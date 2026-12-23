@@ -1,0 +1,214 @@
+/// A decision model on loopback for the tests of sending: one task and one
+/// readiness queue, every socket non-blocking, after
+/// `skills/blood/examples/kqueue_server.blood`.
+namespace judgelint
+
+/// What the model does with the request for a file that says ODD. Every
+/// other request is answered at once.
+@derive(Copy, Eq)
+enum TestModel.Odd {
+    /// Answered like the rest.
+    Plain,
+    /// Answered once this many other requests have arrived.
+    Late { others: u64 },
+    /// Busy the first time, asking for no wait, and answered the second.
+    BusyOnce,
+    /// Refused for good, once this many other requests have been answered.
+    Denied { others: u64 },
+    /// Answered with something that isn't JSON.
+    NotJson,
+}
+
+/// What the model saw.
+@derive(Copy, Eq)
+struct TestModel.Served {
+    /// Requests that arrived, the odd one each time it came.
+    requests: u64 = 0
+    /// Times the odd request arrived.
+    odd: u64 = 0
+    /// The model held the odd request for others that never came, and
+    /// answered it at last so the test could end.
+    gave_up: bool = false
+}
+
+/// The listener's token. A connection's is its descriptor plus one.
+priv const MODEL_LISTENER: u64 = 0
+/// How long the model holds a request for others that don't come. A sender
+/// that fills its places never makes it wait.
+priv const MODEL_PATIENCE: u64 = 5_000_000_000
+/// Yes, with probability 0.9, to the one question a request asks.
+priv const MODEL_ANSWER: str = "{\"answers\": [{\"type\": \"predicate\", \"probability\": 0.9}]}"
+
+/// The model while it serves. Connections are kept by raw descriptor, as
+/// a map holds only values that copy.
+priv struct TestModel {
+    odd: TestModel.Odd
+    served: TestModel.Served = TestModel.Served {}
+    /// What has arrived on each connection that isn't yet a whole request.
+    inboxes: Map<i32, std.bytes.Bytes> = Map.new()
+    /// The connection the odd request is held on.
+    held: Option<i32> = .None
+    stopped: bool = false
+}
+
+/// A response with the status line's `status`, `extra` header lines and `body`.
+priv fn model_response(status: str, extra: str, body: str) -> str {
+    "HTTP/1.1 $status\r\n${extra}Content-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body"
+}
+
+/// How long the first request in `text` is, once all of it has arrived.
+priv fn whole_request(text: str) -> Option<u64> {
+    let head = (try text.find("\r\n\r\n")).ok()? + 4
+    let length = 0
+    for line in text.split("\r\n") {
+        // The head ends at its empty line.
+        if line.is_empty() { break }
+        if (try line.split_once(":")) is .Ok(pair) && pair.before.eq_ignore_ascii_case("content-length") {
+            length = std.num.parse_u64(pair.after.trim()) ?? 0
+        }
+    }
+    if text.len() >= head + length { .Some(head + length) } else { .None }
+}
+
+/// Sends `response` on the connection `fd`.
+priv fn model_send(fd: i32, response: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let socket = std.os.from_raw(fd)
+    let sent = try std.sys.Net.send(socket, response)
+    let _ = std.os.into_raw(move socket)
+    if sent is .Err(cause) { fail cause }
+}
+
+/// Reads once from the connection `fd` onto `inbox`. False when the other
+/// end has closed it.
+priv fn model_read(fd: i32, mut inbox: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    let socket = std.os.from_raw(fd)
+    let got = try std.sys.Net.recv_upto(socket, mut inbox, 64 << 10)
+    let _ = std.os.into_raw(move socket)
+    match got {
+        .Ok(count) => count > 0,
+        .Err(cause) => cause.kind is .WouldBlock,
+    }
+}
+
+/// Answers the held request when the others it waits for have come, or
+/// `anyway`.
+priv fn TestModel.release(mut model: TestModel, anyway: bool) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = model.held ?? return
+    let others = model.served.requests - model.served.odd
+    let (wanted, response) = match model.odd {
+        .Late { others: wanted } => (wanted, model_response("200 OK", "", MODEL_ANSWER)),
+        .Denied { others: wanted } => (wanted, model_response("401 Unauthorized", "", "{\"error\": {\"message\": \"no\"}}")),
+        .Plain | .BusyOnce | .NotJson => return,
+    }
+    if others < wanted && !anyway { return }
+    model.held = .None
+    model_send(fd, response)?
+}
+
+/// Takes one request, `text`, that arrived on the connection `fd`.
+priv fn TestModel.take(mut model: TestModel, fd: i32, text: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    model.served.requests += 1
+    if !text.contains("ODD") {
+        model_send(fd, model_response("200 OK", "", MODEL_ANSWER))?
+        return model.release(false)?
+    }
+    model.served.odd += 1
+    match model.odd {
+        .Plain => model_send(fd, model_response("200 OK", "", MODEL_ANSWER))?,
+        .Late { .. } | .Denied { .. } => {
+            model.held = .Some(fd)
+            model.release(false)?
+        },
+        .BusyOnce if model.served.odd == 1 => model_send(fd, model_response("503 Service Unavailable", "Retry-After: 0\r\n", ""))?,
+        .BusyOnce => model_send(fd, model_response("200 OK", "", MODEL_ANSWER))?,
+        .NotJson => model_send(fd, model_response("200 OK", "", "<html>busy</html>"))?,
+    }
+}
+
+/// Accepts every connection that's waiting.
+priv fn TestModel.accept_all(mut model: TestModel, mut poll: std.sys.Poller, listener: std.os.Fd)
+    needs { std.sys.Net, std.sys.Poll }
+    fails { std.sys.IoError }
+{
+    loop {
+        let .Ok(socket) = (try std.sys.Net.accept_nonblocking(listener)) else { break }
+        let fd = std.os.into_raw(move socket)
+        std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: fd.to_u64() + 1 }, std.sys.Interest.of(.Readable))?
+        model.inboxes.insert(fd, std.bytes.Bytes.new())
+    }
+}
+
+/// Reads what has arrived on the connection `fd` and takes each whole
+/// request. A connection that says STOP ends the serving.
+priv fn TestModel.on_ready(mut model: TestModel, mut poll: std.sys.Poller, fd: i32)
+    needs { std.sys.Net, std.sys.Poll }
+    fails { std.sys.IoError }
+{
+    let inbox = model.inboxes.remove(fd) ?? return
+    if !model_read(fd, mut inbox) {
+        std.sys.Poll.deregister(mut poll, fd) ?? ()
+        std.sys.Net.close_quiet(std.os.from_raw(fd))
+        if model.held == .Some(fd) { model.held = .None }
+        return
+    }
+    loop {
+        let text = inbox.to_str() ?? ""
+        let length = whole_request(text) ?? break
+        if text.starts_with("STOP") { model.stopped = true } else { model.take(fd, text[..length])? }
+        inbox.consume(length)
+    }
+    model.inboxes.insert(fd, move inbox)
+}
+
+/// Serves until a connection says STOP.
+priv fn TestModel.run(mut model: TestModel, mut poll: std.sys.Poller, listener: std.os.Fd)
+    needs { std.sys.Net, std.sys.Poll }
+    fails { std.sys.IoError }
+{
+    std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: MODEL_LISTENER }, std.sys.Interest.of(.Readable))?
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+    while !model.stopped {
+        let patience: Option<u64> = if model.held is .Some(_) { .Some(MODEL_PATIENCE) } else { .None }
+        if std.sys.Poll.wait(mut poll, mut ready, patience)? == 0 && model.held is .Some(_) {
+            model.served.gave_up = true
+            model.release(true)?
+        }
+        for event in ready {
+            if event.token.raw == MODEL_LISTENER {
+                model.accept_all(mut poll, listener)?
+            } else {
+                model.on_ready(mut poll, (event.token.raw - 1).to_i32())?
+            }
+        }
+    }
+}
+
+/// Serves on `listener`, which doesn't block, treating the odd request as
+/// `odd`, until `stop_model` is called. Returns what it saw.
+fn serve_model(listener: std.os.Fd, odd: TestModel.Odd) -> TestModel.Served
+    needs { std.sys.Net, std.sys.Poll }
+    fails { std.sys.IoError }
+{
+    let poll = std.sys.Poll.open()?
+    let model = TestModel { odd }
+    let ran = try model.run(mut poll, listener)
+    std.sys.Poll.close(mut poll) ?? ()
+    for fd in model.inboxes.keys() { std.sys.Net.close_quiet(std.os.from_raw(fd)) }
+    if ran is .Err(cause) { fail cause }
+    model.served
+}
+
+/// Tells the model on `port` to stop.
+fn stop_model(port: u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let none: Option<std.os.Timespec> = .None
+    let socket = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), none)?
+    defer std.sys.Net.close_quiet(move socket)
+    std.sys.Net.send(socket, "STOP\r\n\r\n")?
+}
+
+test "a request is whole once its head and all of its body have arrived" {
+    assert whole_request("POST / HTTP/1.1\r\nHost: x\r\n") is .None
+    assert whole_request("POST / HTTP/1.1\r\ncontent-length: 4\r\n\r\nab") is .None
+    assert whole_request("POST / HTTP/1.1\r\nContent-Length: 4\r\n\r\nabcdPOST") == .Some(42)
+    assert whole_request("STOP\r\n\r\n") == .Some(8)
+}
