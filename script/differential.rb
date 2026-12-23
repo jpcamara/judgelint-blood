@@ -235,17 +235,20 @@ def examples
   write(".judgelint/rules/cohesive/fail/mixed/a.rb", "SMELL\n")
 end
 
-Case = Struct.new(:name, :build, :args, :env, :cache, :wording, :responses, :steps, :racing, :stall, keyword_init: true)
+Case = Struct.new(:name, :build, :args, :env, :cache, :wording, :responses, :steps, :racing, :stall, :takes, keyword_init: true)
 CASES = []
 
 # Adds a case: `args` run in the project `build` makes. `cache: true` keeps
 # the cache; `wording:` is where a stderr that differs by design is cut;
 # `racing: true` compares how many requests went out, not which;
 # `stall:` has the mock hold one request back, and counts the others it held up;
+# `takes:` is how many seconds each binary's run must take, where the time
+# is the only sign of how often a request that never arrives was tried;
 # `steps` are more runs in the same project, each [args, block to run first].
-def add(name, args, build, env: {}, cache: false, wording: nil, responses: nil, steps: [], racing: false, stall: nil)
+def add(name, args, build, env: {}, cache: false, wording: nil, responses: nil, steps: [], racing: false, stall: nil,
+        takes: nil)
   CASES << Case.new(name: name, build: build, args: args, env: env, cache: cache, wording: wording,
-                    responses: responses, steps: steps, racing: racing, stall: stall)
+                    responses: responses, steps: steps, racing: racing, stall: stall, takes: takes)
 end
 
 FULL = -> { full }
@@ -464,8 +467,12 @@ add("a wrapped answer", [], -> { config; rule("smell"); write("app/bad.rb", "SME
   "result" => { "answers" => { "smell.1-1" => { "type" => "noul", "noul" => 0.97 } }, "usage" => { "input_tokens" => 7 } },
   "success" => true
 )]])
+# A connection that's refused fails at once. One that can't be made for
+# another reason is tried three more times, after 2, 4 and 8 seconds.
 add("nothing listening", [], -> { smelly; config(model: { "api_base" => "http://127.0.0.1:1" }) },
-    wording: "Couldn't reach typesafe:jev-latest at http://127.0.0.1:1/v1/systemone: ")
+    wording: "Couldn't reach typesafe:jev-latest at http://127.0.0.1:1/v1/systemone: ", takes: 0.0..1.5)
+add("no route to the model", [], -> { smelly; config(model: { "api_base" => "https://0.0.0.1:9" }) },
+    wording: "Couldn't reach typesafe:jev-latest at https://0.0.0.1:9/v1/systemone: ", takes: 14.0..16.0)
 # Neither reads past four megabytes of an answer, nor asks for it again.
 add("an answer too long to read", [], SMELLY, responses: [[200, "{\"answers\": \"#{'x' * (4 * 1024 * 1024)}\"}"]],
     wording: "Couldn't reach typesafe:jev-latest at ")
@@ -576,9 +583,11 @@ end
 def observe(binary, args, env, cache)
   MOCK.requests.clear
   full_args = cache ? args : args + ["--no-cache"]
+  started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
   out, err, status = Open3.capture3({ "JUDGELINT_TEST_KEY" => "secret" }.merge(env), binary, *full_args)
+  took = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
   requests = MOCK.requests.map { |r| [r[:path], r[:headers].sort, r[:body]] }.sort
-  { status: status.exitstatus, out: out, err: err, requests: requests, cache: records(CACHE), held_up: MOCK.held_up }
+  { status: status.exitstatus, out: out, err: err, requests: requests, cache: records(CACHE), held_up: MOCK.held_up, took: took }
 end
 
 # Everything one binary does in a case's project.
@@ -616,6 +625,8 @@ def differences(kase, rust, blood)
     # The port must hold none up. Rust's threads take jobs a few at a time,
     # so one or two can wait behind the stalled one there; that's reported.
     found << [step, :"requests held up by the stalled one", a[:held_up], b[:held_up]] if kase.stall && b[:held_up] > 0
+    times = [a[:took], b[:took]].map { |t| t.round(2) }
+    found << [step, :"seconds taken, outside #{kase.takes}", *times] if kase.takes && !times.all? { |t| kase.takes.cover?(t) }
     counts = [a[:requests].size, b[:requests].size]
     found << [step, :"how many requests", *counts] if kase.racing && counts.uniq.size > 1
     ea, eb = cut(a[:err], kase.wording), cut(b[:err], kase.wording)
@@ -640,7 +651,8 @@ CASES.each do |kase|
   found = differences(kase, rust, blood)
   if found.empty?
     held = kase.stall ? "; held up: rust #{rust.sum { |r| r[:held_up] }}, blood #{blood.sum { |r| r[:held_up] }}" : ""
-    puts "ok    #{kase.name}  (exit #{rust.map { |r| r[:status] }.join(', ')}; #{rust.sum { |r| r[:requests].size }} requests#{held})"
+    took = kase.takes ? format("; took: rust %.2f s, blood %.2f s", rust[0][:took], blood[0][:took]) : ""
+    puts "ok    #{kase.name}  (exit #{rust.map { |r| r[:status] }.join(', ')}; #{rust.sum { |r| r[:requests].size }} requests#{held}#{took})"
     next
   end
   failed += 1
