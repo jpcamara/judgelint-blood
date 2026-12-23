@@ -1,28 +1,29 @@
-/// What the model is shown: one file, or every file in a directory, with each
-/// line numbered so a question can point at a range, followed by any context
-/// files the rule names, which are there to read and never judged.
+/// The text the model is shown. It is one file, or every file in a directory.
+/// Each line is numbered so that a question can refer to a range of lines. Any
+/// context files the rule names come after, and the model reads them but
+/// doesn't judge them.
 ///
-/// A judgehint is a comment (#, //, --, /*, <!--, or ;) starting with
-/// `judgehint:` that says why the code is the way it is. The model weighs it
-/// for the window it falls in, or for the whole directory.
+/// A judgehint is a comment (#, //, --, /*, <!--, or ;) that starts with
+/// `judgehint:` and explains why the code is written the way it is. The model
+/// takes it into account for the window the comment is in, or for the whole
+/// directory.
 ///
-/// The state is written once, already escaped as the inside of a JSON
-/// string, so what is hashed when a run is planned is byte for byte what is
-/// sent.
+/// The state is written once, already escaped as the inside of a JSON string,
+/// so the bytes hashed during planning are the bytes that are sent.
 namespace judgelint
 
-/// What counting a source's lines finds.
+/// The line count of a source, and where its judgehints are.
 pub struct Scan {
     line_count: u64 = 0
-    /// The lines with a judgehint.
+    /// The numbers of the lines with a judgehint.
     hints: Vec<u64> = []
 }
 
 priv const HINT: str = "judgehint:"
 priv const COMMENT_OPENERS: [str; 6] = ["#", "//", "--", "/*", "<!--", ";"]
 
-/// How many bytes the white space that ends at `end` takes, or 0 when
-/// what ends there isn't white space.
+/// The length in bytes of the white space character that ends at `end`, or 0
+/// when the character there isn't white space.
 priv fn space_before(line: [u8], end: u64) -> u64 {
     if end == 0 { return 0 }
     let last = line[end - 1]
@@ -39,7 +40,8 @@ priv fn space_before(line: [u8], end: u64) -> u64 {
     if wide { 3 } else { 0 }
 }
 
-/// Whether `line` has a comment that starts with `judgehint:`.
+/// Whether `line` has a comment that starts with `judgehint:`. White space may
+/// come between the comment opener and `judgehint:`.
 pub fn has_judgehint(line: [u8]) -> bool {
     let from = 0
     loop {
@@ -67,16 +69,17 @@ pub fn push_json_text(mut out: std.bytes.Bytes, text: [u8]) {
     }
 }
 
-/// Appends each line of `text` with its number, as the inside of a JSON
-/// string, and adds what it finds to `scan`. A file's lines are numbered
-/// from 1; a directory's count carries on across its files, so a hint's
-/// line is its place in the whole.
+/// Appends each line of `text` with its number, as the inside of a JSON string,
+/// and records the line count and judgehints in `scan`. Line numbers start at 1
+/// for each file. `scan` counts lines across all the files of a directory, so a
+/// judgehint's line number there is its position in the whole directory.
 pub fn push_numbered(mut out: std.bytes.Bytes, text: [u8], mut scan: Scan) {
     let number: u64 = 0
     let at = 0
     while at < text.len() {
         let newline = std.bytes.find_byte(text, at, text.len(), '\n')
-        // A line's end is `\n` or `\r\n`; a `\r` that ends the text stays.
+        // A line ends at `\n` or `\r\n`. A `\r` at the end of the text is part
+        // of the last line.
         let end = if newline < text.len() && newline > at && text[newline - 1] == '\r' { newline - 1 } else { newline }
         number += 1
         scan.line_count += 1
@@ -98,27 +101,29 @@ pub fn push_windows(mut into: Vec<Lines>, line_count: u64, size: u64) {
     }
 }
 
-/// Whether a range has a judgehint the model should weigh. A directory's
-/// hints count for all of it.
+/// Whether a judgehint applies to `lines`. A judgehint anywhere in a directory
+/// applies to the whole directory.
 pub fn Scan.has_hint(scan: Scan, lines: Lines, directory: bool) -> bool {
     !scan.hints.is_empty() && (directory || scan.hints.any({ line => line >= lines.first && line <= lines.last }))
 }
 
-/// Where a source's text comes from, read again when it's sent.
+/// Where a source's text comes from. The text is read from there again when the
+/// source is sent.
 pub enum Origin {
     /// The file at the source's path.
     File
-    /// Text that isn't on disk, like an example in a spec.
+    /// Text that has no file to itself, such as an example in a spec.
     Inline { text: str }
-    /// A directory's files, except the ignored and binary ones.
+    /// The directory's files, without the ignored and binary files.
     Directory { files: Vec<str> }
 }
 
-/// What a model is shown: a file or a directory, and the name it goes by.
+/// A file, directory or inline text to show the model, and the name the model
+/// sees for it.
 pub struct Source {
     path: str
-    /// What the model sees in place of the path, so an example's path
-    /// doesn't give its answer away.
+    /// The name the model sees instead of the path. An example's path would
+    /// reveal the expected answer.
     shown_as: Option<str>
     origin: Origin
 }
@@ -128,13 +133,14 @@ pub fn Source.shown(source: Source) -> str {
     source.shown_as.clone() ?? source.path.clone()
 }
 
-/// A file's path inside the directory, as the model sees it.
+/// The name the model sees for a file inside the directory.
 pub fn Source.member_shown(source: Source, file: str) -> str {
     let inside = (file.strip_prefix(source.path) ?? file.clone()).strip_prefix("/") ?? file.clone()
     "${source.shown()}/$inside"
 }
 
-/// The directory's files as the model sees them.
+/// The names the model sees for the directory's files. Empty for a source that
+/// isn't a directory.
 pub fn Source.places(source: Source) -> Vec<str> {
     if source.origin is .Directory { files } { [source.member_shown(file) for file in files] } else { [] }
 }
@@ -147,18 +153,22 @@ priv fn push_heading(mut out: std.bytes.Bytes, label: str, name: str) {
     out.push_str("\\n\\n")
 }
 
-/// Appends a file as the model is shown it: its name, then its numbered lines.
+/// Appends a file as the model sees it, which is the file's name and then its
+/// numbered lines.
 pub fn push_file(mut out: std.bytes.Bytes, shown: str, text: [u8], mut scan: Scan) {
     push_heading(mut out, "Path: ", shown)
     push_numbered(mut out, text, mut scan)
 }
 
-/// Appends a directory's name and its files, read from the project.
-/// Returns the files shown, or none for a directory that can't be judged:
-/// one with a file judgelint won't send, too large or leading outside the
-/// project, or a binary one when a change is being checked, unless it's in
-/// a format that's never code, or with files that add up to more than one
-/// file can be. Then only its name is appended.
+/// Appends a directory's name and its files, read from the project, and returns
+/// the files that were appended. Ignored files are left out. Binary files are
+/// left out too, except when a change is being checked and the format could be
+/// code.
+///
+/// Returns none when the directory can't be judged, and then only the
+/// directory's name is appended. That happens when a file is one judgelint
+/// won't send, is too large or leads outside the project, when a binary file
+/// isn't left out, or when the files together are larger than one file may be.
 pub fn push_directory(
     mut out: std.bytes.Bytes, project: Project, source: Source, changed: bool, mut scan: Scan, mut text: std.bytes.Bytes,
 ) -> Option<Vec<str>>
@@ -169,7 +179,8 @@ pub fn push_directory(
     let named = out.len()
     let files: Vec<str> = []
     let total = 0
-    // A directory's name is a path, not a pattern: `pay[1]` isn't `pay1`.
+    // The directory's name is escaped because it is a path and not a pattern.
+    // `pay[1]` must not match `pay1`.
     let inside = project.expand(["${escape_pattern(source.path)}/**/*"]) catch { bad => fail .Pattern { bad } }
     for file in move inside {
         let contents = project.read_into(file, mut text)?
@@ -193,8 +204,9 @@ pub fn push_directory(
     .Some(files)
 }
 
-/// Appends the files a source was planned with, read again; one in `held`
-/// by its name there. Fails when one can no longer be sent.
+/// Reads the files a source was planned with again and appends them. When
+/// `held` is given, a file in that open directory is opened relative to it.
+/// Fails when a file can no longer be sent.
 pub fn Source.push_again(source: Source, mut out: std.bytes.Bytes, project: Project, held: Option<Held>, mut text: std.bytes.Bytes)
     needs { std.sys.Fs, std.sys.Process, std.os.Libc }
     fails { Project.Error }

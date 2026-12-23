@@ -1,40 +1,43 @@
-/// Sends a plan's requests and settles its jobs with what comes back.
-/// One task sends. It drives the `http` package's reactor itself and keeps
-/// a fixed number of requests out: when one is answered the next takes its
-/// place, so a slow response, or a request waiting to be sent again, holds
-/// up only itself. Other tasks make the requests ready ahead of it, a
-/// window at a time, each on a lane of its own, so they come in the plan's
-/// order. Each job's state is written again from its source, so a file that
-/// changed since it was planned isn't sent, and a state is held only for
-/// the few windows about to go.
+/// Sends the planned requests and records the verdicts. One task does all the
+/// sending. It drives the `http` package's reactor directly and has
+/// `REQUESTS_AT_ONCE` requests in flight. When a response arrives, the task
+/// starts the next request, so a slow response or a request waiting for a retry
+/// doesn't delay the others. Up to `LANES` other tasks build requests ahead of
+/// the sender, a window of `REQUESTS_AT_ONCE` requests at a time. Each of those
+/// tasks sends its windows on a channel called a lane, and the sender reads the
+/// lanes in rotation, so requests are sent in plan order. Building a request
+/// reads the job's file again. A file that changed after planning is not sent,
+/// and a file's text is in memory only for the few windows that are about to be
+/// sent.
 namespace judgelint
 
-/// How many requests are out at once, across every file. Each holds its
-/// body, so this bounds what a run of any size keeps in memory, and how
-/// many are out when one fails. Requests are made ready a window of as
-/// many at a time.
+/// The number of requests in flight at a time, across all files. Each request
+/// owns its body, so this limits the memory that a run of any size uses, and
+/// the number of requests still in flight when one fails. It is also the number
+/// of requests in a window, the batch in which requests are built.
 pub const REQUESTS_AT_ONCE: u64 = 32
 
-/// How many tasks make windows ready for the one that sends. Two keep
-/// ahead of it. Each holds a window that's ready and one it's making.
+/// The number of tasks that prepare requests for the sender. Two are enough to
+/// keep it busy.
 priv const LANES: u64 = 2
 
-/// How much of a response is asked for at a time.
+/// The number of bytes requested from a response body in one read.
 priv const READ_BYTES: u64 = 64 << 10
 
-/// Why sending stopped.
+/// The reason sending stopped.
 pub enum SendError {
     Ask { bad: Client.Error }
-    /// A source isn't what was planned.
+    /// A file changed or was deleted after planning.
     Changed { path: str }
     Cache { bad: Cache.Error }
-    /// The certificates an https endpoint is checked against can't be read.
+    /// The system certificates used to verify an https endpoint couldn't be
+    /// read.
     NoRoots
-    /// The reactor couldn't be opened or waited on.
+    /// The reactor couldn't be opened or polled.
     Reactor { cause: std.sys.IoError }
 }
 
-/// What the user is told.
+/// Returns the message shown to the user.
 pub fn SendError.message(error: SendError) -> str {
     match error {
         .Ask { bad } => bad.message(),
@@ -45,8 +48,8 @@ pub fn SendError.message(error: SendError) -> str {
     }
 }
 
-/// What a run sends from: its plan, where each model's requests go, and
-/// the certificates an https endpoint's own is checked against.
+/// The inputs to sending, shared by every task: the run, the plan, each model's
+/// target, and the system certificates used to verify https endpoints.
 @derive(Copy)
 priv struct Sending {
     run: view Run
@@ -55,7 +58,7 @@ priv struct Sending {
     roots: view Option<tls.TrustStore>
 }
 
-/// Where each model's requests go.
+/// Returns each model's `Target`, indexed by `ModelId`.
 priv fn targets_of(run: Run) -> std.arena.Arena<ModelId, Target> needs { std.sys.Env } fails { SendError } {
     let targets: std.arena.Arena<ModelId, Target> = std.arena.Arena.with_capacity(run.models.len())
     for model in run.models.values_view() {
@@ -64,7 +67,8 @@ priv fn targets_of(run: Run) -> std.arena.Arena<ModelId, Target> needs { std.sys
     targets
 }
 
-/// The system's certificates, read once, when a model is reached over https.
+/// Loads the system certificates if any model is reached over https. They are
+/// loaded once per run.
 priv fn roots_for(targets: std.arena.Arena<ModelId, Target>) -> Option<tls.TrustStore>
     needs { std.sys.TlsRoots }
     fails { SendError }
@@ -73,37 +77,39 @@ priv fn roots_for(targets: std.arena.Arena<ModelId, Target>) -> Option<tls.Trust
     .Some(tls.TrustStore.system() catch { _ => fail .NoRoots })
 }
 
-/// A source that isn't what was planned, and the request that found it so.
+/// A file that changed after planning, and the first request affected.
 priv struct Stale {
     at: u64
     path: str
 }
 
-/// A request ready to send.
+/// A request that is ready to send.
 priv struct Outgoing {
-    /// Its place in the plan.
+    /// The request's index in `plan.requests`.
     index: u64
-    /// Which time this is that it's sent.
+    /// The number of this attempt, starting at 1.
     attempt: u64 = 1
     request: http.ClientRequest
 }
 
-/// A window's requests, ready to send.
+/// The requests of one window, ready to send.
 priv struct Ready {
     requests: Vec<Outgoing> = []
-    /// The first job whose source changed. Its requests aren't here.
+    /// The first file in the window that changed after planning. `requests`
+    /// leaves out the requests of every changed file.
     changed: Option<Stale> = .None
 }
 
-/// What a task that makes requests ready keeps from one to the next.
+/// The buffers that a task reuses while it builds requests.
 priv struct Preparer {
     priv states: States = States {}
-    /// The state as a JSON string, for a model that takes it as text.
+    /// The state encoded as a JSON string, for requests that send the state as
+    /// text.
     priv quoted: std.bytes.Bytes = std.bytes.Bytes.new()
     priv ids: Vec<QuestionId> = []
 }
 
-/// The body of a request about the state the preparer has written.
+/// Builds the body of `request` from the state the preparer last wrote.
 priv fn Preparer.body(mut preparer: Preparer, sending: Sending, ask: Ask, request: Request) -> Vec<u8> {
     let endpoint = sending.run.models[request.model].client.endpoint
     let set = sending.plan.sets[ask.set]
@@ -116,9 +122,10 @@ priv fn Preparer.body(mut preparer: Preparer, sending: Sending, ask: Ask, reques
     body.into_vec()
 }
 
-/// Adds to `ready` the requests at `pending`, reading the files in `held`
-/// by name. A job whose source changed since it was planned is noted, and
-/// its requests left out.
+/// Builds the requests at the indexes in `pending` and appends them to `ready`.
+/// When `held` is given, files are opened relative to that open directory. If a
+/// job's file changed after planning, its requests are left out and the first
+/// such file is recorded in `ready.changed`.
 priv fn Preparer.make_ready(mut preparer: Preparer, sending: Sending, pending: [u64], held: Option<Held>, mut ready: Ready)
     needs { std.sys.Fs, std.sys.Process, std.os.Libc }
 {
@@ -141,26 +148,27 @@ priv fn Preparer.make_ready(mut preparer: Preparer, sending: Sending, pending: [
     }
 }
 
-/// The directory of the file a request's job is about, when it's about one
-/// file named by a path with no `..` in it.
+/// Returns the directory of the file that request `index` is about. Returns
+/// none if the job's source isn't a single file or its path contains `..`.
 priv fn directory_of(plan: Plan, index: u64) -> Option<str> {
     let ask = if plan.jobs[plan.requests[index].job] is .Waiting { ask } { ask } else { return .None }
     if !(ask.source.origin is .File) || !is_contained(ask.source.path) { return .None }
     .Some(ask.source.path[..name_start(ask.source.path)].clone())
 }
 
-/// How many of `pending`, from the first, are about files in the first
-/// one's directory, `name`, or, with no name, aren't about one file.
+/// Returns the length of the run of requests at the start of `pending` that
+/// share the directory `name`, which is the first request's directory. When
+/// `name` is none, the run is the requests that have no directory.
 priv fn run_in(plan: Plan, pending: [u64], name: Option<str>) -> u64 {
     let count = 1
     while count < pending.len() && directory_of(plan, pending[count]) == name { count += 1 }
     count
 }
 
-/// Makes ready the requests at `pending`, which are about files in the
-/// directory `name`. It's opened once, without following a link, and each
-/// file is opened by name in it. A directory that can't be opened so leaves
-/// each file to be opened by its whole path, which says what's wrong with it.
+/// Builds the requests at `pending`, which are all about files in the directory
+/// `name`. The directory is opened once, without following links, and each file
+/// is opened relative to it. If the directory can't be opened, each file is
+/// opened by its full path, and that attempt reports the error.
 priv fn Preparer.prepare_in(mut preparer: Preparer, sending: Sending, pending: [u64], move name: str, mut ready: Ready)
     needs { std.sys.Fs, std.sys.Process, std.os.Libc }
 {
@@ -174,7 +182,8 @@ priv fn Preparer.prepare_in(mut preparer: Preparer, sending: Sending, pending: [
     }
 }
 
-/// Makes the requests at `pending` ready, a run from one directory at a time.
+/// Builds the requests at `pending`. Consecutive requests for files in the same
+/// directory share one open directory.
 priv fn Preparer.prepare(mut preparer: Preparer, sending: Sending, pending: [u64]) -> Ready
     needs { std.sys.Fs, std.sys.Process, std.os.Libc }
 {
@@ -192,15 +201,16 @@ priv fn Preparer.prepare(mut preparer: Preparer, sending: Sending, pending: [u64
     ready
 }
 
-/// The requests of the `window`th window.
+/// Returns the request indexes in window number `window`.
 priv fn window_of(plan: Plan, window: u64) -> Vec<u64> {
     let from = window * REQUESTS_AT_ONCE
     [index for index in from..std.num.min(from + REQUESTS_AT_ONCE, plan.requests.len())]
 }
 
-/// Makes every `step`th window ready, from the `first`, and puts each on
-/// `lane`, which holds one: the task waits there for the sender to take
-/// it. Ends with the windows, or when the sender closes the lane.
+/// Builds every `step`th window, starting with window `first`, and sends each
+/// to `lane`. The lane has a capacity of one, so the task blocks until the
+/// sender has taken the previous window. Returns after the last window, or when
+/// the sender closes the lane.
 priv fn prepare_lane(sending: Sending, lane: std.sync.Channel<Ready>, first: u64, step: u64)
     needs { std.sys.Fs, std.sys.Process, std.os.Libc }
 {
@@ -213,64 +223,65 @@ priv fn prepare_lane(sending: Sending, lane: std.sync.Channel<Ready>, first: u64
     }
 }
 
-/// What came of sending a request once.
+/// The outcome of one attempt at a request.
 priv enum Received {
     Answered
-    /// Worth sending again, after a wait.
+    /// The request should be retried after a wait.
     Again { after: std.time.Duration }
     Failed { error: SendError }
 }
 
-/// The first request that failed, and why.
+/// The index of a failed request and its error.
 priv struct SendFailure {
     at: u64
     error: SendError
 }
 
-/// A job whose requests were all answered.
+/// A job whose requests have all been answered, and its verdicts.
 priv struct Settlement {
     job: JobId
     verdicts: Vec<Verdict>
 }
 
-/// A job with requests out, and what has come back for it.
+/// A job with requests in flight, and the answers received for it so far.
 priv struct Pending {
     job: JobId
-    /// How many of its requests haven't been answered.
+    /// The number of the job's requests that haven't been answered yet.
     open: u64
-    /// Each model's answers.
+    /// The answers so far, one `Answers` per model.
     answers: Vec<Answers>
 }
 
-/// A request that's out, with no response yet.
+/// A request that has been sent and has no response yet.
 priv struct Asked {
-    /// The reactor's name for it.
+    /// The reactor's identifier for the request.
     ticket: http.ReactorTicket
     outgoing: Outgoing
-    /// Sent on a new connection, not on one kept from an earlier request.
+    /// True if the request was sent on a new connection. False if it could
+    /// reuse a connection from an earlier request.
     fresh: bool
 }
 
-/// A request whose response has started.
+/// A request whose response has started to arrive.
 priv linear struct Answering {
     ticket: http.ReactorTicket
     outgoing: Outgoing
     status: u16
     headers: http.ClientHeaders
-    /// What the rest of the body is read through.
+    /// The handle for reading the response body.
     handle: http.BodyHandle
     body: std.bytes.Bytes
 }
 
-/// A request waiting to be sent again.
+/// A request waiting to be retried.
 priv struct Resend {
     outgoing: Outgoing
-    /// The clock's reading when it's due.
+    /// The clock time at which to retry, in nanoseconds.
     due: u64
 }
 
-/// The reactor, and the requests that hold the run's places: out, being
-/// answered, or held to be sent again.
+/// The reactor and the requests that count towards `REQUESTS_AT_ONCE`: those
+/// awaiting a response, those being read, and those waiting to be retried.
 priv linear struct Wire {
     core: http.ClientReactorCore
     asked: Vec<Asked>
@@ -278,16 +289,18 @@ priv linear struct Wire {
     held: Vec<Resend>
 }
 
-/// What the reactor is allowed: the endpoints people configure, on their
-/// own networks too, a connection kept for each request that's out, and a
-/// response no longer than judgelint reads.
+/// Opens the reactor. The config allows plain http and private addresses,
+/// because people run models on their own networks. It allows
+/// `REQUESTS_AT_ONCE` idle connections per host, and limits a response to
+/// `MAX_RESPONSE_BYTES`.
 priv fn Wire.open() -> Wire needs { std.sys.Poll } fails { std.sys.IoError } {
     let config = http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)
         .with_max_idle_per_host(REQUESTS_AT_ONCE).with_max_stream_body_bytes(.Some(MAX_RESPONSE_BYTES))
     Wire { core: http.ClientReactorCore.open(config)?, asked: [], answering: Vec.new_linear(), held: [] }
 }
 
-/// Closes every connection, and the responses still being read.
+/// Closes the responses that are still being read, then shuts down the reactor
+/// and its connections.
 priv fn Wire.close(move wire: Wire) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } {
     let Wire { core, answering, .. } = move wire
     for reply in move answering {
@@ -297,61 +310,68 @@ priv fn Wire.close(move wire: Wire) needs { std.sys.Clock, std.sys.Net, std.sys.
     http.ClientReactorCore.shutdown(move core)
 }
 
-/// How many of the run's places are taken.
+/// Returns how many of the `REQUESTS_AT_ONCE` slots are in use.
 priv fn Wire.in_use(wire: Wire) -> u64 {
     wire.asked.len() + wire.answering.len_linear() + wire.held.len()
 }
 
-/// Takes out the request with no response yet that the reactor calls `ticket`.
+/// Removes and returns the request with `ticket` that has no response yet.
 priv fn Wire.take_asked(mut wire: Wire, ticket: http.ReactorTicket) -> Option<Asked> {
     let at = wire.asked.find_index({ asked => asked.ticket == ticket })?
     (try wire.asked.swap_remove(at)).ok()
 }
 
-/// Takes out the request being answered that the reactor calls `ticket`.
+/// Removes and returns the request with `ticket` whose response is being read.
 priv fn Wire.take_answering(mut wire: Wire, ticket: http.ReactorTicket) -> Option<Answering> {
     let at = wire.answering.view_linear().find_index({ reply => reply.ticket == ticket })?
     (try wire.answering.swap_remove(at)).ok()
 }
 
-/// How long from `now` until the first held request is due, when one is held.
+/// Returns the time from `now` until the earliest retry is due, or none if no
+/// request is waiting to be retried.
 priv fn Wire.until_due(wire: Wire, now: u64) -> Option<u64> {
     if wire.held.is_empty() { return .None }
     let first = wire.held.fold(std.u64.MAX, { soonest, held => std.num.min(soonest, held.due) })
     .Some(std.u64.saturating_sub(first, now))
 }
 
-/// What the sending task keeps.
+/// The state of the sending task.
 priv struct Sender {
-    /// Makes every window ready when no other task does.
+    /// Builds a window when no lane supplies it.
     priv preparer: Preparer = Preparer {}
-    /// The next window to take.
+    /// The number of the next window to fetch.
     priv window: u64 = 0
-    /// The window being taken from, its next request last.
+    /// The unsent requests of the current window, in reverse order so that the
+    /// next request is popped from the end.
     priv ready: Vec<Outgoing> = []
     priv ids: Vec<QuestionId> = []
-    /// One response's answers.
+    /// A buffer for the answers read from one response.
     priv read: Answers = Answers {}
-    /// The jobs with requests out. There are about as many as requests out.
+    /// The jobs with requests in flight. The list has about as many entries as
+    /// there are requests in flight.
     priv pending: Vec<Pending> = []
     priv values: Vec<f64> = []
     priv reader: Cache.Reader = Cache.Reader {}
     priv settled: Vec<Settlement> = []
     priv added: Cache.Additions = Cache.Additions {}
     priv usage: Usage = Usage {}
-    /// The failure of the earliest request that failed. After one, no
-    /// more requests are started: a dead endpoint fails the run once.
+    /// The failure of the earliest failed request in plan order. Once this is
+    /// set, no more requests are started, so a dead endpoint fails the run with
+    /// a single error.
     priv failed: Option<SendFailure> = .None
-    /// Why the wait for responses ended early, when it did.
+    /// The error from polling the reactor, if polling failed and ended the
+    /// sending early.
     priv broken: Option<std.sys.IoError> = .None
 }
 
-/// Notes the failure of the request at `at`, unless an earlier one is noted.
+/// Records the failure of request `at`, unless a request earlier in the plan
+/// has already failed.
 priv fn Sender.fail_at(mut sender: Sender, at: u64, move error: SendError) {
     if !(sender.failed is .Some(first) && first.at <= at) { sender.failed = .Some(SendFailure { at, error }) }
 }
 
-/// How many requests the job of the request at `at` has.
+/// Returns the number of requests in the job that request `at` belongs to. A
+/// job's requests are adjacent in the plan.
 priv fn requests_of_job(requests: [Request], at: u64) -> u64 {
     let job = requests[at].job
     let first = at
@@ -361,7 +381,9 @@ priv fn requests_of_job(requests: [Request], at: u64) -> u64 {
     end - first
 }
 
-/// How long a response asks to wait before the request is sent again.
+/// Returns the wait that a response's `Retry-After` header gives in seconds,
+/// limited to 30 seconds. Returns none if the header is missing or isn't a
+/// number.
 priv fn retry_after(response: http.ClientResponse) -> Option<std.time.Duration> {
     let asked = response.header("retry-after")?
     let parsed: Option<f64> = try std.num.parse_f64(asked.trim())
@@ -370,8 +392,8 @@ priv fn retry_after(response: http.ClientResponse) -> Option<std.time.Duration> 
     .Some(std.time.millis((std.f64.clamp(seconds, 0.0, 30.0) * 1000.0).to_i64()))
 }
 
-/// Fills in the answers earlier runs left to the questions of a job that
-/// weren't sent.
+/// Fills in a job's unanswered questions from the cache. These are the
+/// questions that weren't sent because an earlier run had answered them.
 priv fn Sender.fill_cached(mut sender: Sender, run: Run, plan: Plan, ask: Ask, mut answers: Vec<Answers>)
     needs { std.sys.Fs }
     fails { SendError }
@@ -390,8 +412,8 @@ priv fn Sender.fill_cached(mut sender: Sender, run: Run, plan: Plan, ask: Ask, m
     }
 }
 
-/// The row of the job the request at `index` belongs to, among the jobs
-/// with requests out: a new one when this is the first of its answers.
+/// Returns the index in `sender.pending` of the job that request `index`
+/// belongs to. Adds the job if this is the first of its responses.
 priv fn Sender.row_of(mut sender: Sender, run: Run, plan: Plan, index: u64, ask: Ask) -> u64 {
     let job = plan.requests[index].job
     if sender.pending.find_index({ pending => pending.job == job }) is .Some(at) { return at }
@@ -401,9 +423,10 @@ priv fn Sender.row_of(mut sender: Sender, run: Run, plan: Plan, index: u64, ask:
     sender.pending.len() - 1
 }
 
-/// Keeps the answers in a response to the request at `index`, in the cache
-/// and with its job's, and settles the job when this was the last of its
-/// requests.
+/// Reads the answers in `body`, the response to request `index`, and adds them
+/// to the cache and to the job's answers. If this was the job's last unanswered
+/// request, works out the job's verdicts. Fails if the body isn't JSON or an
+/// answer can't be read.
 priv fn Sender.keep(mut sender: Sender, run: Run, plan: Plan, index: u64, body: [u8])
     needs { std.sys.Fs }
     fails { SendError }
@@ -438,10 +461,12 @@ priv fn Sender.keep(mut sender: Sender, run: Run, plan: Plan, index: u64, body: 
     sender.settled.push(Settlement { job: request.job, verdicts })
 }
 
-/// How long to wait before a request that got `result`, and no answers, on
-/// its `attempt`th try is sent again. Fails when it isn't to be. Nothing
-/// listening isn't going to change in a few seconds; a dropped or stalled
-/// connection might.
+/// Returns how long to wait before retrying a request whose attempt number
+/// `attempt` ended in `result` without answers. Fails with the error to report
+/// if the request shouldn't be retried: the status isn't in `RETRY_STATUSES`,
+/// `is_worth_retrying` rejects the failure, or all `RETRIES` retries are used.
+/// A refused connection means nothing is listening, and that won't change in a
+/// few seconds. A dropped or stalled connection might recover.
 priv fn retry_wait(client: Client, result: Result<http.ClientResponse, http.ClientError>, attempt: u64) -> std.time.Duration
     fails { SendError }
 {
@@ -462,7 +487,9 @@ priv fn retry_wait(client: Client, result: Result<http.ClientResponse, http.Clie
     }
 }
 
-/// Reads what came back for the request at `index`, sent `attempt` times.
+/// Handles the result of attempt number `attempt` at request `index`. A
+/// successful response goes to `keep`. Any other result is retried or failed as
+/// `retry_wait` decides.
 priv fn Sender.receive(
     mut sender: Sender, run: Run, plan: Plan, index: u64, result: Result<http.ClientResponse, http.ClientError>, attempt: u64,
 ) -> Received
@@ -478,9 +505,10 @@ priv fn Sender.receive(
     }
 }
 
-/// The next request to send, from the windows in turn: each from its lane,
-/// or made ready here when there are no lanes. None when every request has
-/// been taken, or when a source isn't what was planned, which fails the run.
+/// Returns the next request to send. Windows are taken in order, each from its
+/// lane, or built here when there are no lanes. Returns none when every request
+/// has been taken. Also returns none when a file changed after planning, after
+/// recording the failure that ends the run.
 priv fn Sender.next(mut sender: Sender, sending: Sending, lanes: [std.sync.Channel<Ready>]) -> Option<Outgoing>
     needs { std.sys.Fs, std.sys.Process, std.os.Libc }
 {
@@ -499,9 +527,10 @@ priv fn Sender.next(mut sender: Sender, sending: Sending, lanes: [std.sync.Chann
     (try sender.ready.pop()).ok()
 }
 
-/// Settles a request that got `result`: its answers are kept, or it's held
-/// to be sent again, or it fails the run. Held, it keeps its place: an
-/// endpoint that's failing is asked no faster than the places allow.
+/// Handles `result`, the outcome of one attempt at `outgoing`. The answers are
+/// saved, or a retry is scheduled, or the failure is recorded. A request
+/// waiting to be retried still counts towards `REQUESTS_AT_ONCE`, so a failing
+/// endpoint doesn't receive requests faster than that limit allows.
 priv fn Sender.land(
     mut sender: Sender, sending: Sending, mut wire: Wire, move outgoing: Outgoing, result: Result<http.ClientResponse, http.ClientError>,
 )
@@ -517,15 +546,15 @@ priv fn Sender.land(
     }
 }
 
-/// Sends `outgoing`. `fresh` asks for a new connection, not one kept from
-/// an earlier request.
+/// Sends `outgoing`. When `fresh` is true the request opens a new connection
+/// and doesn't reuse one from an earlier request.
 priv fn Sender.launch(mut sender: Sender, sending: Sending, mut wire: Wire, move outgoing: Outgoing, fresh: bool)
     needs { http.HostLookup, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random }
 {
     let target = sending.targets[sending.plan.requests[outgoing.index].model]
     let roots: Option<tls.TrustStore> = if target.is_secure() && sending.roots is .Some(store) { .Some(store.clone()) } else { .None }
     let config = if fresh { wire.core.config().with_max_idle_per_host(0) } else { wire.core.config() }
-    // The request is kept, to send again if this try fails.
+    // Clone the request so that it can be sent again if this attempt fails.
     match (try config.resolve_request(outgoing.request.clone(), move roots)) {
         .Ok(prepared) => {
             let ticket = wire.core.submit_open(move prepared, std.sys.Clock.now())
@@ -535,7 +564,8 @@ priv fn Sender.launch(mut sender: Sender, sending: Sending, mut wire: Wire, move
     }
 }
 
-/// Asks for more of a response's body. One that can't be read fails.
+/// Requests the next part of a response body. If the read can't be started, the
+/// response is closed and the attempt is handled as a failure.
 priv fn Sender.read_on(mut sender: Sender, sending: Sending, mut wire: Wire, move reply: Answering)
     needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random }
 {
@@ -550,8 +580,8 @@ priv fn Sender.read_on(mut sender: Sender, sending: Sending, mut wire: Wire, mov
     }
 }
 
-/// Adds `chunk` to a response's body, and settles its request when that's
-/// the end of it.
+/// Appends `chunk` to the response body. After the last chunk, closes the
+/// response and handles the complete result.
 priv fn Sender.on_read(mut sender: Sender, sending: Sending, mut wire: Wire, move reply: Answering, chunk: http.ClientBodyChunk)
     needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random }
 {
@@ -562,7 +592,7 @@ priv fn Sender.on_read(mut sender: Sender, sending: Sending, mut wire: Wire, mov
     sender.land(sending, mut wire, move outgoing, .Ok(http.ClientResponse { status, headers, body: body.into_vec() }))
 }
 
-/// Acts on what the reactor reports of one request.
+/// Handles one event from the reactor.
 priv fn Sender.on_event(mut sender: Sender, sending: Sending, mut wire: Wire, move event: http.ReactorEvent)
     needs { http.HostLookup, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random }
 {
@@ -579,7 +609,8 @@ priv fn Sender.on_event(mut sender: Sender, sending: Sending, mut wire: Wire, mo
         },
         .OpenFailed { slot, gen, err, retryable_stale } => {
             let asked = wire.take_asked(http.ReactorTicket { slot, gen }) ?? return
-            // A connection kept from an earlier request had been closed: once more, on a new one.
+            // The reused connection had already been closed. Try once more on a
+            // new one.
             if retryable_stale && !asked.fresh { return sender.launch(sending, mut wire, asked.outgoing, true) }
             sender.land(sending, mut wire, asked.outgoing, .Err(err))
         },
@@ -597,7 +628,7 @@ priv fn Sender.on_event(mut sender: Sender, sending: Sending, mut wire: Wire, mo
     }
 }
 
-/// Sends again each held request that's due.
+/// Sends again every request whose retry is due.
 priv fn Sender.relaunch_due(mut sender: Sender, sending: Sending, mut wire: Wire)
     needs { http.HostLookup, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random }
 {
@@ -608,9 +639,10 @@ priv fn Sender.relaunch_due(mut sender: Sender, sending: Sending, mut wire: Wire
     }
 }
 
-/// Keeps `REQUESTS_AT_ONCE` requests out for as long as there are requests
-/// to send: a place is filled as soon as its request is settled. After a
-/// failure no more are started; those out are finished, as Rust's are.
+/// Sends requests until none are left, with `REQUESTS_AT_ONCE` in flight
+/// whenever that many remain. A new request starts as soon as a slot is free.
+/// After a failure no new requests are started, and the requests already in
+/// flight run to completion, as in the Rust version.
 priv fn Sender.send_all(mut sender: Sender, sending: Sending, lanes: [std.sync.Channel<Ready>])
     needs { http.HostLookup, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.os.Libc }
     fails { std.sys.IoError }
@@ -631,8 +663,8 @@ priv fn Sender.send_all(mut sender: Sender, sending: Sending, lanes: [std.sync.C
     }
 }
 
-/// One task's part of the sending: the first sends, and each of the others
-/// makes the windows of a lane ready.
+/// Runs one of the sending tasks. Task 0 sends and returns its `Sender`. Each
+/// other task builds the windows for one lane and returns none.
 priv fn send_part(sending: Sending, lanes: [std.sync.Channel<Ready>], part: u64) -> Option<Sender>
     needs { http.HostLookup, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.os.Libc }
 {
@@ -642,15 +674,17 @@ priv fn send_part(sending: Sending, lanes: [std.sync.Channel<Ready>], part: u64)
     }
     let sender = Sender {}
     if (try sender.send_all(sending, lanes)) is .Err(cause) { sender.broken = .Some(cause) }
-    // The windows still on their way are never sent.
+    // Close the lanes so that the preparing tasks stop. Windows they have built
+    // are not sent.
     for lane in lanes { lane.close() }
     .Some(sender)
 }
 
-/// Sends every request of the plan and settles the jobs they answer, then
-/// writes the new answers to the cache. After a request fails for good no
-/// more are started, from any file: a dead endpoint fails the run once.
-/// Answers that came back are kept.
+/// Sends every request in the plan, sets each fully answered job to `Settled`
+/// with its verdicts, and writes the new answers to the cache. After a request
+/// fails and won't be retried, no more requests are started for any file, so a
+/// dead endpoint fails the run with a single error. Answers that had already
+/// arrived are still saved.
 pub fn send(run: Run, mut plan: Plan, mut usage: Usage)
     needs {
         http.HostLookup, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process,
@@ -661,7 +695,8 @@ pub fn send(run: Run, mut plan: Plan, mut usage: Usage)
     let targets = targets_of(run)?
     let roots = roots_for(targets)?
     let sending = Sending { run, plan, targets, roots }
-    // One window is made where it's sent, and so is everything when there's one task.
+    // With fewer requests than one full window, or only one task, there are no
+    // lanes and the sender builds the requests itself.
     let spare = std.num.min(std.tasks.Tasks.width() - 1, plan.requests.len() / REQUESTS_AT_ONCE)
     let lanes: Vec<std.sync.Channel<Ready>> = [std.sync.Channel.new(1) for _ in 0..std.num.min(LANES, spare)]
     let parts = std.tasks.run_workers<Option<Sender>>(lanes.len() + 1) { part => send_part(sending, lanes, part) }

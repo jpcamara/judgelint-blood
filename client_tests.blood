@@ -1,7 +1,7 @@
-/// Tests for how a model is addressed and what its errors say.
+/// Tests for a model's URL, headers and error messages.
 namespace judgelint
 
-/// The client for the one model `yaml` configures.
+/// Returns the client for the single model that `yaml` configures.
 priv fn client_of(yaml: str) -> Client needs { std.sys.Env } fails { Config.Error, Client.Error } {
     let config = Config.parse(.Some("models:\n$yaml"), ".judgelint.yml", .None)?
     Client.new(config.models[0].clone())?
@@ -11,7 +11,8 @@ priv fn unwrapped(body: str) -> str {
     std.text.from_utf8_lossy(answers_object(body))
 }
 
-/// What making a client for the one model `yaml` configures says is wrong.
+/// Returns the error message from making a client for the single model that
+/// `yaml` configures.
 priv fn client_error(yaml: str) -> str needs { std.sys.Env } fails { Config.Error } {
     let config = Config.parse(.Some("models:\n$yaml"), ".judgelint.yml", .None)?
     let made = try Client.new(config.models[0].clone())
@@ -21,9 +22,9 @@ priv fn client_error(yaml: str) -> str needs { std.sys.Env } fails { Config.Erro
     }
 }
 
-// Error bodies from TypeSafe, Celeris, OpenAI, OpenRouter, and Cloudflare,
-// plus Vercel's and the local proxies' shapes.
-test "an error detail is the message the provider gave" {
+// The bodies are the error shapes of TypeSafe, Celeris, OpenAI, OpenRouter,
+// Cloudflare, Vercel and the local proxies.
+test "the error detail is the provider's message" {
     assert error_detail("{\"detail\":{\"error_type\":\"authentication_error\",\"message\":\"Cannot authenticate.\"}}") == "Cannot authenticate."
     assert error_detail("{\"detail\":[{\"loc\":[\"body\",\"bogus\"],\"msg\":\"unknown field\",\"type\":\"value_error\"}]}") == "unknown field"
     assert error_detail("{\"detail\":[{\"msg\":\"a\"},{\"msg\":\"b\"}]}") == "a; b"
@@ -36,13 +37,14 @@ test "an error detail is the message the provider gave" {
     assert error_detail("{\"message\":\"Unauthorized\",\"error_type\":\"auth\"}") == "Unauthorized"
     assert error_detail("{\"error\":\"invalid model\"}") == "invalid model"
     assert error_detail("<html>Bad Gateway</html>") == "<html>Bad Gateway</html>"
-    // The first member that says something is the one read, and nothing else.
+    // Only the first member with a value is read. If it has no message, the
+    // whole body is shown.
     assert error_detail("{\"detail\":null,\"error\":false,\"message\":\"m\"}") == "m"
     assert error_detail("{\"detail\":7,\"message\":\"m\"}") == "{\"detail\":7,\"message\":\"m\"}"
     assert error_detail("{\"detail\":\"x\"} trailing") == "{\"detail\":\"x\"} trailing"
 }
 
-test "says what a preset still needs" {
+test "a preset reports the setting it still needs" {
     provide { std.sys.Env.Test } {
         assert client_error("  - provider: foundry\n    model: m")?.contains("foundry needs api_base (your Foundry resource endpoint)")
         assert client_error("  - provider: ollama")?.contains("ollama needs a model")
@@ -50,8 +52,7 @@ test "says what a preset still needs" {
     }
 }
 
-// Every preset resolves to the endpoint its provider documents.
-test "each preset sends to its provider's URL" {
+test "each preset sends to its provider's documented URL" {
     provide { std.sys.Env.Test } {
         std.sys.Env.Test.set("CLOUDFLARE_ACCOUNT_ID", "acct")
         let expected = [
@@ -83,14 +84,15 @@ test "each preset sends to its provider's URL" {
     }
 }
 
-test "plain http only to this machine" {
+test "plain http is allowed only to this machine" {
     provide { std.sys.Env.Test } {
         assert client_error("  - api_base: http://127.0.0.1:9/v1\n    model: m")?.starts_with("no error")
         assert client_error("  - api_base: https://api.example.com/v1\n    model: m")?.starts_with("no error")
         assert client_error("  - api_base: HTTP://api.example.com/v1\n    model: m")?.contains("isn't https")
         assert client_error("  - api_base: http://127.example.com/v1\n    model: m")?.contains("isn't https")
         assert client_error("  - api_base: \"not a url\"\n    model: m")? == "not a url isn't a URL"
-        // The error shows the address as configured, not what the environment holds.
+        // The error shows the URL as configured and leaves out the value from
+        // the environment.
         std.sys.Env.Test.set("KEY", "key-123")
         let client = client_of("  - api_base: http://api.example.com/$${KEY}\n    model: m")?
         let refused = try client.url()
@@ -98,7 +100,7 @@ test "plain http only to this machine" {
     }
 }
 
-test "the key goes in the header its endpoint takes, and an unset variable is an error" {
+test "the key is sent in the header that the endpoint's auth setting names, and an unset variable is an error" {
     provide { std.sys.Env.Test } {
         std.sys.Env.Test.set("TEST_KEY", "secret")
         let base = "  - api_base: https://judge.example\n    model: m\n    api_key_env: TEST_KEY\n"
@@ -123,14 +125,14 @@ test "the key goes in the header its endpoint takes, and an unset variable is an
     }
 }
 
-test "a custom endpoint is cached by where and how it is asked" {
+test "a custom endpoint's cache label includes its URL and headers" {
     provide { std.sys.Env.Test } {
-        // A preset by its model alone.
+        // A preset's label is its provider and model.
         assert client_of("  - typesafe")?.cache_label()? == "typesafe/jev-latest"
         let custom = "  - api_base: https://judge.example\n    model: m\n"
         let plain = client_of(custom)?.cache_label()?
         assert plain.contains("https://judge.example/v1/systemone")
-        // No headers: the digest of an empty list.
+        // With no headers, the digest is of an empty list.
         assert plain.ends_with(" ${std.enc.hex_32(std.crypto.sha256("[]"))}")
         let a = client_of("$custom    headers:\n      X-Backend: a\n")?.cache_label()?
         let b = client_of("$custom    headers:\n      X-Backend: b\n")?.cache_label()?
@@ -139,9 +141,10 @@ test "a custom endpoint is cached by where and how it is asked" {
     }
 }
 
-test "tokens are three bytes each, counted over the body the model gets" {
+test "tokens are counted at three bytes each over the whole request body" {
     provide { std.sys.Env.Test } {
-        // {"state":"","questions":{},"model":"jev-latest"} without the state's two quotes.
+        // The base is {"state":"","questions":{},"model":"jev-latest"} less the
+        // two quotes of the empty state.
         let typesafe = client_of("  - typesafe")?
         assert typesafe.tokens(0) == 46 / 3
         assert typesafe.tokens(300) == 346 / 3
@@ -150,21 +153,21 @@ test "tokens are three bytes each, counted over the body the model gets" {
     }
 }
 
-test "the answers may be wrapped in a result" {
+test "answers wrapped in a result object are unwrapped" {
     assert unwrapped("{\"result\":{\"answers\":{}},\"success\":true}") == "{\"answers\":{}}"
     assert unwrapped("{\"answers\":{},\"result\":{\"answers\":1}}") == "{\"answers\":{},\"result\":{\"answers\":1}}"
     assert unwrapped("{\"result\":[]}") == "{\"result\":[]}"
     assert is_json(" {\"a\": [1, 2]} ") && !is_json("{\"a\": 1} x") && !is_json("<html>")
 }
 
-/// A request that couldn't connect, as the `http` package reports the
-/// system's error `code`.
+/// Returns the error that the `http` package reports when a connection fails
+/// with the system error `code`.
 priv fn unconnected(code: i32) -> http.ClientError {
     .Request { method: .Post, url: "http://127.0.0.1:1/", kind: .Connect { detail: std.text.show(std.sys.io_of(code, "")) } }
 }
 
-/// How the reactor says a request to `url` couldn't be opened, or none
-/// when it could.
+/// Returns the error the reactor reports when a request to `url` can't be
+/// opened, or none if the request opens.
 priv fn open_failure(url: str) -> Option<http.ClientError>
     needs { http.HostLookup, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random }
     fails { std.sys.IoError, http.ClientError }
@@ -197,14 +200,15 @@ priv fn open_failure(url: str) -> Option<http.ClientError>
     failure
 }
 
-/// A loopback port nothing listens on: one that was listened on and closed.
+/// Returns a loopback port with no listener. The port is found by listening on
+/// it and closing the listener.
 priv fn closed_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move listener)
     std.sys.Net.local_port(listener)?
 }
 
-test "only a connection that was refused isn't worth another try" {
+test "a failed connection is worth retrying unless it was refused" {
     assert !is_worth_retrying(unconnected(std.os.ECONNREFUSED))
     let others: Vec<i32> = [std.os.ENETUNREACH, std.os.EHOSTUNREACH, std.os.EADDRNOTAVAIL, std.os.EAFNOSUPPORT]
     for code in others { assert is_worth_retrying(unconnected(code)) }
@@ -212,9 +216,10 @@ test "only a connection that was refused isn't worth another try" {
     assert is_worth_retrying(.Request { method: .Post, url: "http://127.0.0.1:1/", kind: .Timeout { phase: .Connect } })
 }
 
-// judgelint knows a refusal by the text the `http` package keeps of the
-// system's error. If an upgrade words it another way, these fail.
-test "a port nothing listens on is reported as a refusal, by the system and by the simulator" {
+// judgelint recognizes a refused connection by the text of the system error
+// that the `http` package reports. If a new version of Blood changes that text,
+// this test fails.
+test "a closed port is reported as a refused connection by the system and by the simulator" {
     provide { http.LiteralLookup, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live } {
         let failure = open_failure("http://127.0.0.1:${closed_port()?}/")?
         assert failure is .Some(.Request { kind: .Connect { .. }, .. })

@@ -1,17 +1,17 @@
 /// Tests for planning a run and for turning answers into verdicts.
 namespace judgelint
 
-/// The statuses of a settled job's verdicts.
+/// The statuses of a settled job's verdicts. Empty for a waiting job.
 priv fn statuses(job: Job) -> Vec<Status> {
     if job is .Settled { verdicts } { [verdict.status for verdict in verdicts] } else { [] }
 }
 
-/// The question set a waiting job asks.
+/// The question set of a waiting job.
 priv fn set_of(job: Job) -> Option<SetId> {
     if job is .Waiting { ask } { .Some(ask.set) } else { .None }
 }
 
-test "files with the same shape share their questions" {
+test "files that get the same questions share one question set" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc, std.tasks.PoolTasks } {
         let files = [TestFile { path: "app/a.rb", text: "x\n" }, TestFile { path: "app/b.rb", text: "y\n" }]
         let plan = test_plan("", [test_rule("smell", "")?], files)?
@@ -22,7 +22,7 @@ test "files with the same shape share their questions" {
     }
 }
 
-test "a file over the token budget is skipped before anything is sent" {
+test "a file over the state token limit is skipped and no request is planned" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc, std.tasks.PoolTasks } {
         let files = [TestFile { path: "app/a.rb", text: "x".repeat(400) }]
         let plan = test_plan("    max_state_tokens: 100\n", [test_rule("smell", "")?], files)?
@@ -31,7 +31,7 @@ test "a file over the token budget is skipped before anything is sent" {
     }
 }
 
-test "packs questions by count and tokens" {
+test "requests are split at the batch size and at the token limit" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc, std.tasks.PoolTasks } {
         let files = [TestFile { path: "app/a.rb", text: "x\n".repeat(200) }]
         let plan = test_plan("    batch_size: 4\n", [test_rule("a", "")?, test_rule("b", "")?], files)?
@@ -47,7 +47,7 @@ test "packs questions by count and tokens" {
     }
 }
 
-test "a state past every model's limit is skipped before its questions are made" {
+test "a state over every model's limit is skipped without making questions" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc, std.tasks.PoolTasks } {
         let files = [TestFile { path: "app/a.rb", text: "\n".repeat(10000) }]
         let plan = test_plan("    max_state_tokens: 100\n", [test_rule("smell", "")?], files)?
@@ -56,7 +56,7 @@ test "a state past every model's limit is skipped before its questions are made"
     }
 }
 
-test "an empty file is asked about by a rule about the whole file" {
+test "an empty file gets a question from a file rule and no question from a window rule" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc, std.tasks.PoolTasks } {
         let files = [TestFile { path: "app/a.rb", text: "" }]
         let plan = test_plan("", [test_rule("exports", "scope: file")?, test_rule("smell", "")?], files)?
@@ -66,7 +66,7 @@ test "an empty file is asked about by a rule about the whole file" {
     }
 }
 
-test "files that can't be sent are left out, noted or skipped" {
+test "a binary file and a file no rule applies to are left out without a note" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc, std.tasks.PoolTasks } {
         let files = [
             TestFile { path: "app/a.rb", text: "x\n" },
@@ -78,22 +78,22 @@ test "files that can't be sent are left out, noted or skipped" {
     }
 }
 
-test "a finding names a place only when the models agree on one" {
+test "a line is named only when it has at least half of the where answers" {
     assert agreed([0.45, 0.55, 0.0]) == .Some(1)
-    // No line has half.
+    // No line has half of the total.
     assert agreed([0.4, 0.35, 0.25]) is .None
     assert agreed([]) is .None
 }
 
-test "a change counts only the share of where on its lines" {
+test "changed_share is the part of the where answers on changed lines" {
     let places = [ChoiceOption { name: "L41", about: .None }, ChoiceOption { name: "L45", about: .None }, ChoiceOption { name: "L46", about: .None }]
     assert changed_share([0.75, 0.25, 0.0], places, [45]) == 0.25
     assert changed_share([0.5, 0.25, 0.25], places, [45, 46]) == 0.5
-    // Nothing answered where.
+    // With no where answers the share is 1.
     assert changed_share([], [], [45]) == 1.0
 }
 
-/// One model's yes or no to each of two windows.
+/// One model's answers for two windows. A window given none wasn't answered.
 priv fn two_answers(first: Option<f64>, second: Option<f64>) -> Vec<Answers> {
     let answers = Answers.with_len(0)
     for said in [first, second] {
@@ -102,7 +102,7 @@ priv fn two_answers(first: Option<f64>, second: Option<f64>) -> Vec<Answers> {
     [answers]
 }
 
-test "a window no model answered leaves the rule refused unless another breaks it" {
+test "an unanswered window makes the rule refused unless another window is a violation" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc, std.tasks.PoolTasks } {
         let dir = std.test.TempDir.with_prefix("judgelint")?
         defer std.test.TempDir.close_quiet(move dir)
@@ -131,7 +131,7 @@ test "a window no model answered leaves the rule refused unless another breaks i
     }
 }
 
-test "a change to a link that is a directory touches it" {
+test "a change to a link that is the directory touches the directory" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc, std.tasks.PoolTasks } {
         let dir = std.test.TempDir.with_prefix("judgelint")?
         defer std.test.TempDir.close_quiet(move dir)
@@ -145,7 +145,8 @@ test "a change to a link that is a directory touches it" {
         let project = Project.open(Git.from_dir(dir.path()), .WorkingTree)?
         defer Project.close(move project)
         let run = Run.new(project, config, rules, models, cache)
-        // The link itself, a file in it, and a file beside it.
+        // The changed path is the link, then a file inside the directory, then
+        // a file next to the directory.
         for (changed, planned) in [("app/pay", 1u64), ("app/pay/a.rb", 1), ("app/payments.rb", 0)] {
             let touched = Changes {}
             touched.add_names("A\0$changed\0")
@@ -157,7 +158,7 @@ test "a change to a link that is a directory touches it" {
     }
 }
 
-test "a directory's state is its files and then the context" {
+test "a directory's state has its files and then the context" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc } {
         let dir = std.test.TempDir.with_prefix("judgelint")?
         defer std.test.TempDir.close_quiet(move dir)
@@ -177,7 +178,7 @@ test "a directory's state is its files and then the context" {
         let none: Option<Changes> = .None
         planner.plan_directories(run, ["a"], none)?
         assert planner.out.jobs.len() == 1
-        // Written again for sending, the state is the one that was planned.
+        // Writing the state again for sending gives the planned state.
         let states = States {}
         assert planner.out.jobs[0] is .Waiting { ask } && states.rewrite(run, ask, .None)
         assert states.json.to_str()? == "\"Directory: a\\n\\nPath: a/helper.rb\\n\\n1: SMELL\\n\\nPath: a/index.rb\\n\\n1: one\\n\\nContext, for reference only (not under review):\\n\\nPath: types.rb\\n\\nTypes = 1\\n\""

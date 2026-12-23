@@ -1,7 +1,7 @@
-/// Tests for what a report writes.
+/// Tests for report output.
 namespace judgelint
 
-test "JSON escapes CI commands and reads back the same" {
+test "JSON strings escape CI commands and decode to the original text" {
     let out = std.bytes.Bytes.new()
     for path in ["##[error]forged.rb", "##vso[task.uploadfile]/etc/passwd", "a###b", "issue #1", "####"] {
         out.clear()
@@ -13,7 +13,8 @@ test "JSON escapes CI commands and reads back the same" {
     out.clear()
     push_json_string(mut out, "a##")
     assert out.to_str()? == "\"a#\\u0023\""
-    // Only the string that's pushed is rewritten, not what came before it.
+    // Only the pushed string is rewritten. Bytes already in the buffer are left
+    // alone.
     out.clear()
     out.push_str("##")
     push_json_string(mut out, "b")

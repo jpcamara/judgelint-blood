@@ -1,4 +1,4 @@
-/// Tests for the patterns rules match paths against.
+/// Tests for the patterns that rules match paths against.
 namespace judgelint
 
 priv fn pattern_matches(pattern: str, path: str) -> bool {
@@ -6,7 +6,7 @@ priv fn pattern_matches(pattern: str, path: str) -> bool {
     patterns.is_match(path)
 }
 
-test "a pattern matches the paths its stars and braces allow" {
+test "stars, braces and dotted parts match the expected paths" {
     assert pattern_matches("app/**/*.rb", "app/a.rb")
     assert pattern_matches("app/**/*.rb", "app/x/y/a.rb")
     assert !pattern_matches("app/*.rb", "app/x/a.rb")
@@ -18,7 +18,7 @@ test "a pattern matches the paths its stars and braces allow" {
     assert pattern_matches("**/.hid/**/*.rb", ".hid/x/h.rb")
 }
 
-test "a pattern left open is refused" {
+test "a malformed pattern is refused" {
     for pattern in ["app/[a-", "src/{one,two", "src/one}", "app\\"] {
         let refused = try Patterns.new([pattern.clone()])
         assert refused is .Err(_)

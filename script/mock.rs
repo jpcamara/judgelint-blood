@@ -1,18 +1,19 @@
 //! A decision-model endpoint on localhost for the benchmarks. It answers both
-//! protocols the way the end-to-end tests' stub does: yes with probability
-//! 0.9 when the request mentions SMELL, and 0.1 otherwise. Connections are
-//! kept open, one thread each, so the mock is never the slow part unless
-//! it's asked to be.
+//! protocols the same way as the stub in the end-to-end tests: yes with
+//! probability 0.9 when the request mentions SMELL, and 0.1 otherwise. Each
+//! connection stays open and has a thread to itself, so the mock doesn't slow
+//! a run down unless a delay is requested.
 //!
-//! The first part of the request's path can ask for a wait before the
-//! answer, so one mock serves every case and a config chooses by its
-//! `api_base`:
+//! The first part of the request's path can request a delay before the
+//! answer. One mock therefore serves every case, and a config selects the
+//! delay with its `api_base`:
 //!
 //!   /flat/200/...  200 ms before every answer
 //!   /varied/7/...  100 to 300 ms for most requests, 500 to 1,000 ms for one
-//!                  in ten and 2 s for one in fifty, chosen by a hash of the
-//!                  request's body and the number, so every client waits
-//!                  the same and another number deals the waits differently
+//!                  in ten and 2 s for one in fifty. A hash of the request's
+//!                  body and the number chooses the delay, so every client
+//!                  gets the same delays, and a different number gives a
+//!                  different set.
 //!
 //! usage: mock [PORT]   (prints the port it listens on, then serves)
 
@@ -162,8 +163,9 @@ fn quoted(text: &str) -> String {
     out
 }
 
-/// A choice's answer for a yes probability: "breaks" gets it, or, for a
-/// "where" question, the first option gets everything.
+/// The probabilities for a choice question. With a "breaks" option, "breaks"
+/// gets the yes probability and "follows" gets the remainder. For a "where"
+/// question, the first option gets 1.0.
 fn spread(options: &[&str], yes: f64) -> Vec<(String, f64)> {
     if options.contains(&"breaks") {
         return vec![("breaks".into(), yes), ("follows".into(), 1.0 - yes), ("not_applicable".into(), 0.0)];
@@ -216,12 +218,12 @@ fn answers(body: &[u8]) -> String {
     out
 }
 
-/// FNV-1a, so the wait a body gets is the same on every run.
+/// FNV-1a. It gives a body the same delay on every run.
 fn hash(body: &[u8]) -> u64 {
     body.iter().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x0000_0100_0000_01b3))
 }
 
-/// How long the path asks to wait before answering `body`.
+/// The delay that `path` requests before the answer to `body`.
 fn wait(path: &str, body: &[u8]) -> Duration {
     let mut parts = path.trim_start_matches('/').split('/');
     let millis = match parts.next() {

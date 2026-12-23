@@ -1,11 +1,11 @@
-/// Tests for the two request shapes and how their answers are read.
+/// Tests for the two request formats and for reading their answers.
 namespace judgelint
 
 priv fn asked_about(id: str, yaml: str, first: u64, last: u64) -> Question fails { Rule.Error } {
     Question.new(test_rule(id, yaml)?, Lines { first, last }, .Verdict, .None, .None)
 }
 
-/// The body `protocol` sends for all of `questions`.
+/// Returns the body that `protocol` builds for all of `questions`.
 priv fn body_of(protocol: Protocol, model: Option<str>, state: str, questions: [Question], options: [JsonMember]) -> str {
     let out = std.bytes.Bytes.new()
     let table: std.arena.Arena<QuestionId, Question> = std.arena.Arena.from_vec(questions.to_vec())
@@ -13,7 +13,8 @@ priv fn body_of(protocol: Protocol, model: Option<str>, state: str, questions: [
     out.to_str() ?? ""
 }
 
-/// Each question's first probability, or none, as `protocol` reads `data`.
+/// Returns each question's first probability, or none, as `protocol` reads them
+/// from `data`.
 priv fn read_yes(protocol: Protocol, data: str, questions: [Question]) -> Vec<Option<f64>> fails { BadAnswer } {
     let answers = Answers {}
     let table: std.arena.Arena<QuestionId, Question> = std.arena.Arena.from_vec(questions.to_vec())
@@ -25,17 +26,17 @@ priv fn read_yes(protocol: Protocol, data: str, questions: [Question]) -> Vec<Op
     firsts
 }
 
-test "a System One body carries the state and the questions by key" {
+test "a System One body has the state and the questions keyed by name" {
     let smell = asked_about("smell", "yes_means: It smells.\nno_means: It doesn't.", 1, 40)?
     let plain = asked_about("plain", "", 41, 80)?
     let body = body_of(.SystemOne, .Some("jev-latest"), "\"SMELL\"", [smell.clone(), plain.clone()], [])
     let expected = "{\"state\":\"SMELL\",\"questions\":{\"smell.1-40\":{\"type\":\"noul\",\"instructions\":${std.json.encode(smell.instructions)},\"criteria\":{\"true\":\"It smells.\",\"false\":\"It doesn't.\"}},\"plain.41-80\":{\"type\":\"noul\",\"instructions\":${std.json.encode(plain.instructions)}}},\"model\":\"jev-latest\"}"
     assert body == expected
-    // llama.cpp serves one model and is sent no name.
+    // llama.cpp serves a single model, so the body has no model name.
     assert body_of(.SystemOne, .None, "\"x\"", [], []) == "{\"state\":\"x\",\"questions\":{}}"
 }
 
-test "a Decisions body carries the model, the input and a list of questions" {
+test "a Decisions body has the model, the input and a list of questions" {
     let smell = asked_about("smell", "yes_means: It smells.\nno_means: It doesn't.", 1, 40)?
     let plain = asked_about("plain", "", 1, 40)?
     let body = body_of(.Decisions, .Some("gpt-6-luna"), "\"fine\"", [smell.clone(), plain.clone()], [])
@@ -58,7 +59,7 @@ test "a choice lists its options" {
     assert decisions.contains("\"choices\":[{\"value\":\"breaks\",\"description\":\"The code clearly breaks the rule.\"},")
 }
 
-test "provider options replace or add to the body" {
+test "provider options replace or add body members" {
     let options = [
         JsonMember { name: "x_celeris", json: "{\"explain\":true}" },
         JsonMember { name: "state", json: "\"theirs\"" },
@@ -66,33 +67,34 @@ test "provider options replace or add to the body" {
     ]
     assert body_of(.SystemOne, .Some("m"), "\"ours\"", [], options)
         == "{\"state\":\"theirs\",\"questions\":{},\"model\":7,\"x_celeris\":{\"explain\":true}}"
-    // With no model of its own in the body, an option adds one at the end.
+    // When the body has no model member, the option adds one at the end.
     assert body_of(.SystemOne, .None, "\"ours\"", [], options)
         == "{\"state\":\"theirs\",\"questions\":{},\"x_celeris\":{\"explain\":true},\"model\":7}"
     assert body_of(.Decisions, .None, "\"ours\"", [], options)
         == "{\"model\":7,\"input\":\"ours\",\"questions\":[],\"x_celeris\":{\"explain\":true},\"state\":\"theirs\"}"
 }
 
-test "Decisions answers match by name, then by order" {
+test "Decisions answers are matched by name, then by order" {
     let a = asked_about("a", "", 1, 40)?
     let b = asked_about("b", "", 1, 40)?
     let data = "{\"answers\": [{\"type\": \"predicate\", \"name\": \"b.1-40\", \"probability\": 0.2}, {\"type\": \"predicate\", \"probability\": 0.7}]}"
     assert read_yes(.Decisions, data, [a, b])? == [.Some(0.7), .Some(0.2)]
 }
 
-test "System One answers come in any order, and the first under a key counts" {
+test "System One answers can be in any order, and the first answer for a key is used" {
     let a = asked_about("a", "", 1, 40)?
     let b = asked_about("b", "", 1, 40)?
     let data = "{\"answers\": {\"other\": 1, \"b.1-40\": {\"noul\": 0.2}, \"a.1-40\": {\"noul\": 0.7}, \"b.1-40\": {\"noul\": 2}}}"
     assert read_yes(.SystemOne, data, [a.clone(), b.clone()])? == [.Some(0.7), .Some(0.2)]
-    // The earliest question that can't be read is the one reported, missing or malformed.
+    // The error is for the earliest question whose answer is missing or
+    // malformed.
     let late = try read_yes(.SystemOne, "{\"answers\": {\"b.1-40\": {\"noul\": 2}}}", [a.clone(), b.clone()])
     assert late is .Err(.NoYesNo { key: "a.1-40", shown: "nothing" })
     let early = try read_yes(.SystemOne, "{\"answers\": {\"a.1-40\": {\"noul\": 2}}}", [a, b])
     assert early is .Err(.NoYesNo { key: "a.1-40", shown: "{\"noul\":2}" })
 }
 
-test "refusals are none, not errors" {
+test "a refusal leaves the question unanswered without an error" {
     let a = asked_about("a", "", 1, 40)?
     assert read_yes(.Decisions, "{\"answers\": [{\"type\": \"refusal\", \"name\": \"a.1-40\"}]}", [a.clone()])? == [.None]
     assert read_yes(.SystemOne, "{\"answers\": {\"a.1-40\": {\"type\": \"refusal\"}}}", [a])? == [.None]
@@ -122,7 +124,7 @@ test "answers must be probabilities" {
     assert smell.is_answered_by([0.4])
 }
 
-test "a choice must add up to one" {
+test "a choice's probabilities must add up to one" {
     let smell = asked_about("smell", "convention: Smells.", 1, 40)?
     let wrong = ["{}", "{\"breaks\": 0.2, \"follows\": 0.2}", "{\"breaks\": \"x\", \"follows\": 1.0}"]
     for probabilities in wrong {
@@ -130,7 +132,7 @@ test "a choice must add up to one" {
         let read = try read_yes(.SystemOne, data, [smell.clone()])
         assert read is .Err(.MalformedChoice { .. })
     }
-    // A left-out option has no chance.
+    // An option that is left out gets probability 0.
     let data = "{\"answers\": {\"smell.1-40\": {\"type\": \"choice\", \"probabilities\": {\"breaks\": 0.25, \"follows\": 0.75}}}}"
     let answers = Answers {}
     let table: std.arena.Arena<QuestionId, Question> = std.arena.Arena.from_vec([smell.clone()])
@@ -141,12 +143,12 @@ test "a choice must add up to one" {
     assert answers.get(0) == .Some([0.0, 1.0, 0.0])
     let none = try read_yes(.SystemOne, "{\"answers\": {\"smell.1-40\": {\"type\": \"choice\"}}}", [smell.clone()])
     assert none is .Err(.NoChoice { .. })
-    // A cached one too.
+    // The same check applies to a cached answer.
     assert !smell.is_answered_by([0.2, 0.2, 0.0])
     assert smell.is_answered_by([0.2, 0.8, 0.0])
 }
 
-test "answers are kept by question, with gaps" {
+test "answers are stored by question index, and a question can be unanswered" {
     let answers = Answers.with_len(3)
     answers.set(2, [0.25, 0.75])
     assert answers.get(0) == .None && answers.get(2) == .Some([0.25, 0.75]) && answers.get(9) == .None

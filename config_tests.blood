@@ -1,12 +1,12 @@
-/// Tests for .judgelint.yml and the endpoints it names.
+/// Tests for parsing .judgelint.yml and building its endpoints.
 namespace judgelint
 
-/// The config a .judgelint.yml of `yaml` gives, with --model `model`.
+/// Parses `yaml` as a .judgelint.yml, with `model` as the --model flag.
 priv fn config_of(yaml: str, model: Option<str>) -> Config needs { std.sys.Env } fails { Config.Error } {
     Config.parse(.Some(yaml.clone()), CONFIG_FILE, model)?
 }
 
-/// The endpoint a model entry written as `yaml` gives.
+/// The endpoint for a single model entry written as `yaml`.
 priv fn endpoint_of(yaml: str) -> Endpoint needs { std.sys.Env } fails { Config.Error } {
     let config = config_of("models: [$yaml]\n", .None)?
     config.models.pop() ?? fail Config.Error.NoModels
@@ -20,7 +20,7 @@ priv fn is_close(a: f64, b: f64) -> bool {
     (a - b).abs() < 1e-9
 }
 
-test "the model defaults to jev on typesafe" {
+test "the default model is jev on typesafe" {
     provide { std.sys.Env.Test } {
         let config = config_of("", .None)?
         let jev = config.models[0]
@@ -32,7 +32,7 @@ test "the model defaults to jev on typesafe" {
     }
 }
 
-test "a model is written as provider and model" {
+test "a model can be written as provider or provider:model" {
     provide { std.sys.Env.Test } {
         let yaml = "models: [typesafe, \"cloudflare:clef\", \"openrouter:typesafe/jev-1.13\"]\nthreshold: 0.6\n"
         let config = config_of(yaml, .None)?
@@ -42,7 +42,7 @@ test "a model is written as provider and model" {
     }
 }
 
-test "the model flag replaces the file's models" {
+test "--model replaces the models in the file" {
     provide { std.sys.Env.Test } {
         let config = config_of("models: [typesafe, cloudflare]\nthreshold: 0.6\n", .Some("openai"))?
         assert config_labels(config) == ["openai:gpt-6-luna"]
@@ -50,7 +50,7 @@ test "the model flag replaces the file's models" {
     }
 }
 
-test "a custom endpoint is read from a mapping" {
+test "a mapping defines a custom endpoint" {
     provide { std.sys.Env.Test } {
         let custom = endpoint_of("{api_base: \"https://gateway.example.com\", model: decider, auth: none, protocol: decisions, price_per_million: 0.5, batch_size: 8}")?
         assert custom.label() == "custom:decider"
@@ -59,19 +59,20 @@ test "a custom endpoint is read from a mapping" {
     }
 }
 
-test "presets fill protocol, path, auth and limits" {
+test "a preset supplies protocol, path, auth and batch size" {
     provide { std.sys.Env.Test } {
         let openai = endpoint_of("{provider: openai}")?
         assert openai.protocol == .Decisions && openai.path == "/v1/decisions" && openai.auth == .Bearer
 
-        // Perplexity takes System One bodies at /v1/decisions.
+        // Perplexity accepts System One requests at /v1/decisions.
         let perplexity = endpoint_of("{provider: perplexity}")?
         assert perplexity.protocol == .SystemOne && perplexity.path == "/v1/decisions"
 
         let cloudflare = endpoint_of("{provider: cloudflare}")?
         assert cloudflare.path == "/@cf/cloudflare/{model}"
         assert cloudflare.batch_size == 64
-        // The client expands it when it sends.
+        // The variable isn't expanded here. The client expands it when it
+        // sends a request.
         assert (cloudflare.api_base ?? "").contains("$${CLOUDFLARE_ACCOUNT_ID}")
 
         assert endpoint_of("{provider: typesafe, model: some-new-jev}")?.price_per_million == .None
@@ -99,13 +100,13 @@ test "rejects unknown keys and bad values" {
     }
 }
 
-test "a number may be written in exponent form" {
+test "a number can be written with an exponent" {
     provide { std.sys.Env.Test } {
         assert is_close(config_of("max_cost_usd: 1.0e-07\n", .None)?.max_cost_usd, 1e-7)
     }
 }
 
-test "a preset moved elsewhere loses its key and its cache" {
+test "a preset with a different api_base doesn't get the preset's key or cache label" {
     provide { std.sys.Env.Test } {
         let preset = endpoint_of("typesafe")?
         let moved = endpoint_of("{provider: typesafe, api_base: \"https://elsewhere.example\"}")?
@@ -119,7 +120,7 @@ test "a preset moved elsewhere loses its key and its cache" {
     }
 }
 
-test "a custom endpoint's cache label is written the way the Rust version wrote it" {
+test "a custom endpoint's cache label matches the Rust version's format" {
     provide { std.sys.Env.Test } {
         let custom = endpoint_of("{provider: typesafe, headers: {X-B: \"two\\n\", x-a: one}, provider_options: {effort: low, top: 0.50, n: 3, deep: {on: true, list: [1, null]}}}")?
         assert custom.cache_label == "typesafe/jev-latest /v1/systemone SystemOne {\"effort\":\"low\",\"top\":0.5,\"n\":3,\"deep\":{\"on\":true,\"list\":[1,null]}} {\"X-B\": \"two\\n\", \"x-a\": \"one\"}"
@@ -127,7 +128,7 @@ test "a custom endpoint's cache label is written the way the Rust version wrote 
     }
 }
 
-test "servers on this machine cost nothing" {
+test "a server on localhost is free" {
     provide { std.sys.Env.Test } {
         for local in ["http://localhost:8080", "http://127.0.0.1", "http://[::1]:1/v1", "https://user@localhost"] {
             assert is_local(local)
@@ -140,7 +141,7 @@ test "servers on this machine cost nothing" {
     }
 }
 
-test "a reference to the environment is expanded, and must be set" {
+test "expand_env replaces set variables and fails on an unset one" {
     provide { std.sys.Env.Test } {
         std.sys.Env.Test.set("ACCOUNT", "a1")
         assert expand_env("https://x/$${ACCOUNT}/run/$${ACCOUNT}")? == "https://x/a1/run/a1"

@@ -1,17 +1,17 @@
-/// Tests for reading what changed from git's diffs.
+/// Tests for parsing git's diffs into changed lines.
 namespace judgelint
 
-/// The lines recorded for `path`.
+/// The lines recorded for `path`, or an empty list.
 priv fn changed_lines_of(changes: Changes, path: str) -> Vec<u32> {
     if changes.get(path) is .Some(.Lines { lines }) { lines.clone() } else { [] }
 }
 
-test "a hunk changes the lines it adds, or the line above what it removes" {
+test "a hunk marks the lines it adds, or the line above a deletion" {
     let changes = Changes.from_diff("+++ b/a.rb\n@@ -1,0 +2,2 @@\n+x\n+y\n@@ -9 +10,0 @@\n-z\n+++ /dev/null\n")
     assert changed_lines_of(changes, "a.rb") == [2, 3, 10]
 }
 
-test "a diff names each file it changes" {
+test "changed lines are recorded for each file in a diff" {
     let diff = std.text.join([
         "diff --git a/app/a.rb b/app/a.rb",
         "--- a/app/a.rb",
@@ -43,11 +43,11 @@ test "a diff names each file it changes" {
     let changes = Changes.from_diff(diff)
     assert changed_lines_of(changes, "app/a.rb") == [3, 10, 19, 20, 21]
     assert changed_lines_of(changes, "app/with space.rb") == [1, 2]
-    // A deletion at the top marks line 1.
+    // A deletion at the top of a file marks line 1.
     assert changed_lines_of(changes, "top.rb") == [1]
 }
 
-test "an added line that looks like a header is still a line" {
+test "an added line that looks like a file header is counted as a line" {
     let diff = std.text.join([
         "diff --git a/a.rb b/a.rb",
         "--- a/a.rb",
@@ -76,16 +76,16 @@ test "a changed path must be UTF-8" {
     assert refused is .Err(bad) && bad.message() == "app/\\xff.rb changed, and judgelint can only read paths in UTF-8"
 }
 
-test "deleted files and files with no lines in the diff" {
+test "deleted files are recorded, and files with no diff lines count as fully changed" {
     let changes = Changes.from_diff("+++ b/a.rb\n@@ -1 +1 @@\n-x\n+y\n")
     changes.add_names("M\0a.rb\0D\0gone.rb\0M\0image.png\0")
-    // The diff's lines stay.
+    // The lines from the diff are not replaced.
     assert changed_lines_of(changes, "a.rb") == [1]
     assert changes.get("gone.rb") is .Some(.Deleted)
     assert changes.get("image.png") is .Some(.All)
 }
 
-test "a change since a commit has its lines, its new files and its deletions" {
+test "a change since a ref includes changed lines, new files and deletions" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
         let dir = std.test.TempDir.with_prefix("judgelint")?
         defer std.test.TempDir.close_quiet(move dir)
@@ -102,7 +102,7 @@ test "a change since a commit has its lines, its new files and its deletions" {
         assert changed_lines_of(changes, "a.rb") == [3]
         assert changes.get("gone.rb") is .Some(.Deleted)
         assert changes.get("new.rb") is .Some(.All)
-        // Only what's committed counts for a pull request.
+        // For a pull request, only committed changes count.
         assert Changes.since(git, "main", .Tracked)?.paths().is_empty()
     }
 }

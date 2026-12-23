@@ -1,17 +1,17 @@
-/// The two ways a decision model is asked. System One takes
-/// `{model, state, questions}` with the questions keyed by name. OpenAI's
-/// Decisions API takes `{model, input, questions}` with the questions as a
-/// list.
+/// The two request formats for a decision model. A System One request is
+/// `{model, state, questions}` with the questions keyed by name. A request to
+/// OpenAI's Decisions API is `{model, input, questions}` with the questions as
+/// a list.
 namespace judgelint
 
-/// How a request is laid out and its answers are read.
+/// The format of a request and of the answers in its response.
 @derive(Copy, Eq)
 pub enum Protocol {
     SystemOne
     Decisions
 }
 
-/// The protocol's name in a config file.
+/// Returns the protocol that a config file calls `name`.
 pub fn Protocol.from_name(name: str) -> Option<Protocol> {
     match name {
         "system_one" => .Some(.SystemOne),
@@ -20,7 +20,7 @@ pub fn Protocol.from_name(name: str) -> Option<Protocol> {
     }
 }
 
-/// The name the Rust version files cached answers under.
+/// Returns the name under which the Rust version caches the protocol's answers.
 pub fn Protocol.label(protocol: Protocol) -> str {
     match protocol {
         .SystemOne => "SystemOne",
@@ -28,7 +28,7 @@ pub fn Protocol.label(protocol: Protocol) -> str {
     }
 }
 
-/// Where the state goes in a request.
+/// Returns the name of the request member that carries the state.
 pub fn Protocol.state_key(protocol: Protocol) -> str {
     match protocol {
         .SystemOne => "state",
@@ -36,14 +36,14 @@ pub fn Protocol.state_key(protocol: Protocol) -> str {
     }
 }
 
-/// A size in each protocol.
+/// A size for each protocol.
 @derive(Copy)
 pub struct Protocol.Sizes {
     system_one: u64 = 0
     decisions: u64 = 0
 }
 
-/// The size in `protocol`.
+/// Returns the size for `protocol`.
 pub fn Protocol.Sizes.get(sizes: Protocol.Sizes, protocol: Protocol) -> u64 {
     match protocol {
         .SystemOne => sizes.system_one,
@@ -51,7 +51,8 @@ pub fn Protocol.Sizes.get(sizes: Protocol.Sizes, protocol: Protocol) -> u64 {
     }
 }
 
-/// Appends `"name":` to an object being written, with the comma it needs.
+/// Appends `"name":` to an object that is being written, after a comma if the
+/// object already has a member.
 priv fn push_member_name(mut out: std.bytes.Bytes, name: str) {
     if !(out.is_empty() || std.bytes.ends_with(out, "{")) { out.push_byte(',') }
     std.json.push_str(mut out, name)
@@ -64,8 +65,9 @@ priv fn push_text_member(mut out: std.bytes.Bytes, name: str, text: str) {
     std.json.push_str(mut out, text)
 }
 
-/// System One: yes/no is "noul" and its criteria are keyed true and false; a
-/// choice's options are its criteria.
+/// Appends a question in System One format. A yes/no question has type "noul"
+/// and its criteria are keyed `true` and `false`. A choice's options are its
+/// criteria.
 priv fn push_system_one(mut out: std.bytes.Bytes, question: Question) {
     out.push_byte('{')
     match question.form {
@@ -95,9 +97,10 @@ priv fn push_system_one(mut out: std.bytes.Bytes, question: Question) {
     out.push_byte('}')
 }
 
-/// Decisions: questions carry their names, yes/no is "predicate" with its
-/// criteria as lines of the instructions, as RubyLLM and LiteLLM do, and a
-/// choice lists its options as {value, description}.
+/// Appends a question in Decisions format. Every question carries its name. A
+/// yes/no question has type "predicate" and its criteria are added as lines of
+/// the instructions, as RubyLLM and LiteLLM do. A choice lists its options as
+/// {value, description}.
 priv fn push_decision(mut out: std.bytes.Bytes, question: Question) {
     out.push_byte('{')
     match question.form {
@@ -128,7 +131,7 @@ priv fn push_decision(mut out: std.bytes.Bytes, question: Question) {
     out.push_byte('}')
 }
 
-/// Appends `question` as the protocol asks it.
+/// Appends `question` in the protocol's format.
 pub fn Protocol.push_question(protocol: Protocol, mut out: std.bytes.Bytes, question: Question) {
     match protocol {
         .SystemOne => push_system_one(mut out, question),
@@ -136,72 +139,74 @@ pub fn Protocol.push_question(protocol: Protocol, mut out: std.bytes.Bytes, ques
     }
 }
 
-/// Where one question's probabilities are in a list of answers.
+/// The position and length of one question's probabilities in `Answers.values`.
 @derive(Copy, Eq)
 priv struct Span {
     at: u32
     count: u32
 }
 
-/// Answers to a list of questions, by the question's place in it. An answer
-/// is the probability of yes, or a choice's probability for each of its
-/// options, in order. A question has none when the model refused it, or
-/// hasn't been asked.
+/// The answers to a list of questions, indexed by each question's position in
+/// the list. An answer is the probability of yes or, for a choice, one
+/// probability per option in option order. A question has no answer if the
+/// model refused it or it hasn't been asked.
 pub struct Answers {
     priv spans: Vec<Option<Span>> = []
     priv values: Vec<f64> = []
 }
 
-/// Room for `count` questions, none answered.
+/// Returns `count` unanswered questions.
 pub fn Answers.with_len(count: u64) -> Answers {
     Answers { spans: Vec.filled(count, .None), values: [] }
 }
 
-/// Forgets every question, keeping the room.
+/// Removes every question and leaves the allocated memory for reuse.
 pub fn Answers.clear(mut answers: Answers) {
     answers.spans.clear()
     answers.values.clear()
 }
 
-/// Forgets every answer and makes room for `count` questions.
+/// Removes every answer and leaves `count` unanswered questions.
 pub fn Answers.reset(mut answers: Answers, count: u64) {
     answers.clear()
     for _ in 0..count { answers.spans.push(.None) }
 }
 
-/// Adds the next question, answered with `values`, or unanswered.
+/// Appends a question that is answered with `values` or unanswered.
 pub fn Answers.push(mut answers: Answers, values: Option<[f64]>) {
     answers.spans.push(.None)
     if values is .Some(given) { answers.set(answers.spans.len() - 1, given) }
 }
 
-/// Answers question `at` with `values`.
+/// Sets the answer of question `at` to `values`.
 pub fn Answers.set(mut answers: Answers, at: u64, values: [f64]) {
     answers.spans[at] = .Some(Span { at: answers.values.len().to_u32(), count: values.len().to_u32() })
     for value in values { answers.values.push(value) }
 }
 
-/// Question `at`'s probabilities, when it has an answer.
+/// Returns the probabilities for question `at`, or none if it has no answer.
 pub fn Answers.get(answers: Answers, at: u64) -> Option<[f64]> {
     if at >= answers.spans.len() { return .None }
     let span = answers.spans[at]?
     .Some(answers.values[span.at.to_u64()..span.at.to_u64() + span.count.to_u64()])
 }
 
-/// `value` as a probability: a number from 0 to 1, give or take rounding.
+/// Returns `value` as a probability. It must be between 0 and 1, with a
+/// tolerance of 1e-6 for rounding, and is clamped to that range.
 priv fn probability(value: f64) -> Option<f64> {
     if value.is_finite() && value >= -1e-6 && value <= 1.0 + 1e-6 { .Some(value.clamp(0.0, 1.0)) } else { .None }
 }
 
-/// A choice's probabilities add up to one, give or take rounding.
+/// Returns whether a choice's probabilities sum to between 0.95 and 1.05.
 priv fn adds_up(values: [f64]) -> bool {
     let sum: f64 = 0.0
     for value in values { sum += value }
     sum >= 0.95 && sum <= 1.05
 }
 
-/// Whether a cached answer fits the question as one from the model would:
-/// every value a probability, and a choice's adding up to one.
+/// Returns whether a cached answer passes the checks applied to an answer from
+/// the model. Every value must be a probability. A yes/no question has one
+/// value, and a choice has one value per option that add up to one.
 pub fn Question.is_answered_by(question: Question, values: [f64]) -> bool {
     for value in values {
         if probability(value).is_none() { return false }
@@ -212,7 +217,8 @@ pub fn Question.is_answered_by(question: Question, values: [f64]) -> bool {
     }
 }
 
-/// An answer that can't be read. `shown` is the start of what came instead.
+/// An answer that can't be read. `shown` is the start of the JSON that was
+/// received.
 pub enum BadAnswer {
     NoAnswers { shown: str }
     NoYesNo { key: str, shown: str }
@@ -220,7 +226,7 @@ pub enum BadAnswer {
     MalformedChoice { key: str, shown: str }
 }
 
-/// What the user is told.
+/// Returns the message shown to the user.
 pub fn BadAnswer.message(bad: BadAnswer) -> str {
     match bad {
         .NoAnswers { shown } => "Response has no answers: $shown",
@@ -230,7 +236,7 @@ pub fn BadAnswer.message(bad: BadAnswer) -> str {
     }
 }
 
-/// The first `limit` characters of `text`.
+/// Returns the first `limit` characters of `text`.
 pub fn first_chars(text: str, limit: u64) -> str {
     let end: u64 = 0
     for _ in 0..limit {
@@ -240,14 +246,16 @@ pub fn first_chars(text: str, limit: u64) -> str {
     text[..end].clone()
 }
 
-/// The start of a JSON value, written compactly, or "nothing" when there is none.
+/// Returns the first 200 characters of a JSON value in compact form, or
+/// "nothing" if there is no value.
 priv fn shown(value: Option<std.json.Cursor>) -> str {
     let at = value ?? return "nothing"
     let compact: Option<str> = try { std.json.encode(at.decode<std.json.Value>()?) }
     first_chars(compact ?? "", 200)
 }
 
-/// The member `name` of `value`, when `value` is an object that has one.
+/// Returns the member `name` of `value`, or none if `value` isn't an object or
+/// has no such member.
 priv fn member(value: Option<std.json.Cursor>, name: str) -> Option<std.json.Cursor> {
     let at = value?
     let found: Option<Option<std.json.Cursor>> = try {
@@ -256,26 +264,27 @@ priv fn member(value: Option<std.json.Cursor>, name: str) -> Option<std.json.Cur
     found?
 }
 
-/// The number at `value`, when there is one there.
+/// Returns the number at `value`, or none if `value` isn't a number.
 priv fn number(value: Option<std.json.Cursor>) -> Option<f64> {
     let at = value?
     let found: Option<Option<f64>> = try { if at.kind()? == .Number { .Some(at.as_f64()?) } else { .None } }
     found?
 }
 
-/// The text at `value`, when there is some there.
+/// Returns the string at `value`, or none if `value` isn't a string.
 priv fn text_at(value: Option<std.json.Cursor>) -> Option<str> {
     let at = value?
     let found: Option<Option<str>> = try { if at.kind()? == .Str { .Some(at.as_str()?) } else { .None } }
     found?
 }
 
-/// Whether the model declined to answer.
+/// Returns whether the model declined to answer.
 priv fn is_refusal(answer: Option<std.json.Cursor>) -> bool {
     text_at(member(answer, "type")) == .Some("refusal")
 }
 
-/// Answers the yes/no question at `at`, from `field` of `answer`.
+/// Sets the answer of the yes/no question `at` from the member `field` of
+/// `answer`. A refusal leaves the question unanswered.
 priv fn set_yes(mut into: Answers, at: u64, answer: Option<std.json.Cursor>, field: str, question: Question) fails { BadAnswer } {
     if is_refusal(answer) { return }
     let read: Option<f64> = if number(member(answer, field)) is .Some(value) { probability(value) } else { .None }
@@ -283,14 +292,15 @@ priv fn set_yes(mut into: Answers, at: u64, answer: Option<std.json.Cursor>, fie
     into.set(at, [yes])
 }
 
-/// A System One choice's probability for each option, from an object by
-/// option, read in one pass. An option left out has no chance, and the
-/// first value under a name is the one that counts. None when a value
+/// Reads a System One choice, an object keyed by option name, in one pass.
+/// Returns one probability per option. An option that is missing gets 0, and
+/// when a name appears twice the first value is used. Returns none if a value
 /// isn't a probability.
 priv fn keyed_probabilities(probabilities: std.json.Cursor, options: [ChoiceOption]) -> Option<Vec<f64>> {
     let values: Vec<f64> = Vec.filled(options.len(), 0.0)
     let given: Vec<bool> = Vec.filled(options.len(), false)
-    // Answers mostly come in the order asked, so the option after the last is tried first.
+    // Answers usually arrive in the order asked, so try the option after the
+    // last match first.
     let next: u64 = 0
     let fields = probabilities
     while (fields.next_field() ?? .None) is .Some(field) {
@@ -307,10 +317,10 @@ priv fn keyed_probabilities(probabilities: std.json.Cursor, options: [ChoiceOpti
     .Some(values)
 }
 
-/// A Decisions choice's probability for each option, from a list of
-/// {value, probability}. An option left out has no chance, and the last
-/// entry for a value is the one that counts. None when one isn't a
-/// probability.
+/// Reads a Decisions choice, a list of {value, probability}. Returns one
+/// probability per option. An option that is missing gets 0, and when a value
+/// appears twice the last entry is used. Returns none if the entry used has no
+/// valid probability.
 priv fn listed_probabilities(probabilities: std.json.Cursor, options: [ChoiceOption]) -> Option<Vec<f64>> {
     let values = Vec.with_capacity<f64>(options.len())
     for option in options {
@@ -325,8 +335,8 @@ priv fn listed_probabilities(probabilities: std.json.Cursor, options: [ChoiceOpt
     .Some(values)
 }
 
-/// Answers the choice at `at`: a probability for each of the question's
-/// options.
+/// Sets the answer of the choice question `at` to one probability per option. A
+/// refusal leaves the question unanswered.
 priv fn set_choice(
     mut into: Answers, at: u64, protocol: Protocol, answer: Option<std.json.Cursor>, question: Question, options: [ChoiceOption],
 ) fails { BadAnswer } {
@@ -343,14 +353,15 @@ priv fn set_choice(
         .SystemOne => keyed_probabilities(given, options),
         .Decisions => listed_probabilities(given, options),
     }
-    // What's there must be probabilities, and they must add up to one.
+    // Every value must be a probability, and the values must add up to one.
     let values = read ?? fail .MalformedChoice { key: question.key.clone(), shown: shown(answer) }
     if !adds_up(values) { fail .MalformedChoice { key: question.key.clone(), shown: shown(answer) } }
     into.set(at, values)
 }
 
-/// Answers the question at `at` from `answer`, leaving it unanswered for a
-/// refusal. No answer, or one that isn't what the question takes, fails.
+/// Sets the answer of question `at` from `answer`. A refusal leaves the
+/// question unanswered. Fails if `answer` is missing or has the wrong form for
+/// the question.
 priv fn set_answer(mut into: Answers, at: u64, protocol: Protocol, answer: Option<std.json.Cursor>, question: Question)
     fails { BadAnswer }
 {
@@ -364,15 +375,15 @@ priv fn set_answer(mut into: Answers, at: u64, protocol: Protocol, answer: Optio
     }
 }
 
-/// An answer that couldn't be read, and the place of its question.
+/// An answer that couldn't be read, and the position of its question.
 priv struct Unread {
     at: u64
     bad: BadAnswer
 }
 
-/// Reads a System One response's answers, an object by question key, in
-/// one pass over it. The first answer under a key is the one that counts,
-/// and the failure reported is that of the earliest question.
+/// Reads the answers of a System One response, an object keyed by question key,
+/// in one pass. When a key appears twice the first answer is used. If several
+/// answers are missing or unreadable, the error is for the earliest question.
 priv fn read_keyed(answers: std.json.Cursor, questions: std.arena.Arena<QuestionId, Question>, asked: [QuestionId], mut into: Answers)
     fails { BadAnswer }
 {
@@ -391,14 +402,15 @@ priv fn read_keyed(answers: std.json.Cursor, questions: std.arena.Arena<Question
     if missing < asked.len() { set_answer(mut into, missing, .SystemOne, .None, questions[asked[missing]])? }
 }
 
-/// The name a Decisions answer carries, when it has one that isn't empty.
+/// Returns the name of a Decisions answer, or none if it has no name or an
+/// empty one.
 priv fn answer_name(answer: std.json.Cursor) -> Option<str> {
     text_at(member(.Some(answer), "name")).filter { name => !name.is_empty() }
 }
 
-/// Where the answer to `question` is in a Decisions list: the one with its
-/// name, or else the next unnamed one. `taken` counts the unnamed answers
-/// given out.
+/// Returns the index in a Decisions list of the answer to `question`. That is
+/// the answer with the question's name or, if no answer has the name, the next
+/// unnamed answer. `taken` counts the unnamed answers already used.
 priv fn decision_index(answers: std.json.Cursor, question: Question, mut taken: u64) -> Option<u64> {
     let entries = answers
     let at: u64 = 0
@@ -418,14 +430,15 @@ priv fn decision_index(answers: std.json.Cursor, question: Question, mut taken: 
     next
 }
 
-/// The answer to `question` in a Decisions list.
+/// Returns the answer to `question` in a Decisions list.
 priv fn decision_for(answers: std.json.Cursor, question: Question, mut taken: u64) -> Option<std.json.Cursor> {
     let at = decision_index(answers, question, mut taken)?
     try answers.index(at)
 }
 
-/// Reads each question's answer from a response into `into`, in order, with
-/// none for a refusal. `data` is JSON known to be well formed.
+/// Reads the answer to each question in `asked` from a response into `into`, in
+/// the same order. A refused question is left unanswered. `data` must be
+/// well-formed JSON.
 pub fn Protocol.read_answers(
     protocol: Protocol, data: [u8], questions: std.arena.Arena<QuestionId, Question>, asked: [QuestionId], mut into: Answers,
 ) fails { BadAnswer } {
@@ -446,7 +459,9 @@ pub fn Protocol.read_answers(
     }
 }
 
-/// Appends a request body member the endpoint's provider_options may replace.
+/// Appends the name of a body member and, if `provider_options` replaces the
+/// member, the replacement value. Returns true when the caller should append
+/// the usual value.
 priv fn push_own_member(mut out: std.bytes.Bytes, name: str, options: [JsonMember]) -> bool {
     push_member_name(mut out, name)
     for option in options {
@@ -458,9 +473,9 @@ priv fn push_own_member(mut out: std.bytes.Bytes, name: str, options: [JsonMembe
     true
 }
 
-/// Appends the request body for the `asked` questions about a state, whose
-/// JSON is `state`. The endpoint's provider_options replace or add to what
-/// the body has.
+/// Appends the request body for the questions in `asked` about one state.
+/// `state` is the state's JSON. The endpoint's `provider_options` replace
+/// members of the body or add new ones.
 pub fn Protocol.push_payload(
     protocol: Protocol, mut out: std.bytes.Bytes, model: Option<str>, state: [u8], questions: std.arena.Arena<QuestionId, Question>,
     asked: [QuestionId], options: [JsonMember],

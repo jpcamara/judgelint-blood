@@ -1,12 +1,13 @@
-/// One model (an Endpoint) as it's asked over HTTP: where its requests go,
-/// what they carry, and what its failures mean.
+/// The HTTP side of one model (an `Endpoint`): the URL and headers of its
+/// requests, and how its failures are reported.
 namespace judgelint
 
 pub const RETRY_STATUSES: [u16; 7] = [408, 429, 500, 502, 503, 504, 529]
-/// Answers are a few kilobytes; anything near this is something else.
+/// The largest response judgelint reads. Answers are a few kilobytes, so a
+/// response near this size is not a set of answers.
 pub const MAX_RESPONSE_BYTES: u64 = 4 << 20
 
-/// Why a model can't be asked, or didn't answer.
+/// The reasons a model can't be asked or its response can't be used.
 pub enum Client.Error {
     NeedsSetting { provider: str, setting: str }
     NeedsModel { provider: str }
@@ -22,7 +23,7 @@ pub enum Client.Error {
     Answer { bad: BadAnswer }
 }
 
-/// What the user is told.
+/// Returns the message shown to the user.
 pub fn Client.Error.message(error: Client.Error) -> str {
     match error {
         .NeedsSetting { provider, setting } => "Provider $provider needs $setting in .judgelint.yml",
@@ -40,30 +41,33 @@ pub fn Client.Error.message(error: Client.Error) -> str {
     }
 }
 
-/// Code and keys go over https, except to this machine. `shown` is the URL
-/// as configured, for the error.
+/// Fails unless `url` is https or points at this machine, because requests
+/// carry code and keys. `shown` is the URL as configured, which is what the
+/// error prints.
 priv fn refuse_plain_http(url: str, shown: str) fails { Client.Error } {
     let parsed = std.url.parse(url) catch { std.Malformed { .. } => fail .NotUrl { shown: shown.clone() } }
     if parsed.scheme.eq_ignore_ascii_case("http") && !is_local(url) { fail .PlainHttp { shown: shown.clone() } }
 }
 
-/// One model, ready to be asked.
+/// A configured model that requests can be sent to.
 pub struct Client {
     endpoint: Endpoint
-    /// Where the model is, as configured.
+    /// The model's base URL, as configured.
     priv base: str
-    /// The request body's length without the state or questions.
+    /// The length of a request body without the state and the questions.
     priv base_len: u64
-    /// Whether the state is in the body: provider_options can replace it.
+    /// False when `provider_options` replaces the state in the body.
     priv has_state: bool
 }
 
-/// A client for `endpoint`, which must say where its model is and which it is.
+/// Makes a client for `endpoint`. Fails if the endpoint has no base URL or no
+/// model name.
 pub fn Client.new(move endpoint: Endpoint) -> Client fails { Client.Error } {
     let provider = endpoint.provider.clone()
     let given = endpoint.api_base.clone().filter { base => !base.is_empty() }
     let base = given ?? fail .NeedsSetting { provider, setting: endpoint.needs.clone() ?? "api_base" }
-    // llama.cpp serves one model and doesn't need its name; nothing else can guess it.
+    // llama.cpp serves a single model, so it needs no name. Every other
+    // provider needs one.
     let named = endpoint.model is .Some(model) && !model.is_empty()
     if !named && provider != "llamacpp" { fail .NeedsModel { provider } }
     if !base.contains("$${") { refuse_plain_http(base, base)? }
@@ -76,14 +80,15 @@ pub fn Client.new(move endpoint: Endpoint) -> Client fails { Client.Error } {
     Client { endpoint, base, base_len, has_state }
 }
 
-/// A conservative token count for code: three bytes a token. `state_len` is
-/// the length of the state's JSON in this client's protocol.
+/// Estimates a request's tokens at three bytes per token, which is conservative
+/// for code. `state_len` is the length of the state's JSON in this client's
+/// protocol.
 pub fn Client.tokens(client: Client, state_len: u64) -> u64 {
     (client.base_len + if client.has_state { state_len } else { 0 }) / 3
 }
 
-/// Fails when the model's key isn't set. Called before the first request, so
-/// a run the cache answers needs no key.
+/// Fails if the model's API key isn't set. This is called just before the first
+/// request, so a run that the cache answers completely needs no key.
 pub fn Client.check_key(client: Client) needs { std.sys.Env } fails { Client.Error } {
     if client.endpoint.auth == .None || client.endpoint.api_key().is_some() { return }
     if client.endpoint.api_key_env is .Some(variable) && !variable.is_empty() {
@@ -91,7 +96,7 @@ pub fn Client.check_key(client: Client) needs { std.sys.Env } fails { Client.Err
     }
 }
 
-/// `base` and `path` with one slash between them.
+/// Joins `base` and `path` with a single slash.
 priv fn join_url(base: str, path: str) -> str {
     let end = base.len()
     while end > 0 && base.byte(end - 1) == '/' { end -= 1 }
@@ -99,13 +104,14 @@ priv fn join_url(base: str, path: str) -> str {
     "${base[..end]}/${path[start..]}"
 }
 
-/// The URL as configured, before a variable is filled in, so errors don't
-/// print what the environment holds.
+/// Returns the URL as configured, with variables left unexpanded, so that
+/// errors don't print values from the environment.
 pub fn Client.shown_url(client: Client) -> str {
     join_url(client.base, client.endpoint.path)
 }
 
-/// Where requests go, with the environment's variables filled in.
+/// Returns the URL that requests are sent to, with environment variables
+/// expanded.
 pub fn Client.url(client: Client) -> str needs { std.sys.Env } fails { Client.Error } {
     let base = expand_env(client.base) catch { unset => fail .Unset { unset } }
     let written = expand_env(client.endpoint.path) catch { unset => fail .Unset { unset } }
@@ -115,7 +121,8 @@ pub fn Client.url(client: Client) -> str needs { std.sys.Env } fails { Client.Er
     url
 }
 
-/// The endpoint's own headers, with the environment's variables filled in.
+/// Returns the headers configured on the endpoint, with environment variables
+/// expanded.
 priv fn Client.own_headers(client: Client) -> Vec<ExtraHeader> needs { std.sys.Env } fails { Client.Error } {
     let headers = Vec.with_capacity<ExtraHeader>(client.endpoint.headers.len())
     for header in client.endpoint.headers {
@@ -125,9 +132,11 @@ priv fn Client.own_headers(client: Client) -> Vec<ExtraHeader> needs { std.sys.E
     headers
 }
 
-/// What the model's answers are cached under. Asked any way but the preset's,
-/// that includes the address and headers the variables resolve to, the
-/// headers as a digest, so a variable pointing somewhere else asks again.
+/// Returns the label that the model's answers are cached under. A preset with
+/// its default address, path and protocol is cached under the endpoint's label
+/// alone. Any other endpoint's label also includes the expanded URL and a
+/// digest of the expanded headers, so answers are not reused after a variable
+/// is pointed at a different address.
 pub fn Client.cache_label(client: Client) -> str needs { std.sys.Env } fails { Client.Error } {
     if client.endpoint.as_preset { return client.endpoint.cache_label.clone() }
     let pairs = std.bytes.Bytes.new()
@@ -144,13 +153,14 @@ pub fn Client.cache_label(client: Client) -> str needs { std.sys.Env } fails { C
     "${client.endpoint.cache_label} ${client.url()?} ${std.enc.hex_32(std.crypto.sha256(pairs))}"
 }
 
-/// A client's request without its body: where it goes and the headers it carries.
+/// The URL and headers of a client's requests, without a body.
 pub struct Target {
     priv request: http.ClientRequest
     priv secure: bool
 }
 
-/// The header that carries the key, when the endpoint takes one and it's set.
+/// Returns the header that carries the API key, or none if the endpoint takes
+/// no key or the key isn't set.
 pub fn Client.key_header(client: Client) -> Option<ExtraHeader> needs { std.sys.Env } {
     let key = client.endpoint.api_key()?
     match client.endpoint.auth {
@@ -164,8 +174,9 @@ pub fn Client.key_header(client: Client) -> Option<ExtraHeader> needs { std.sys.
     }
 }
 
-/// Where this client's requests go and the headers they carry: the key,
-/// then the endpoint's own, with the environment's variables filled in.
+/// Builds the client's `Target`. The headers are the key, then Content-Type and
+/// Accept, then the endpoint's configured headers with environment variables
+/// expanded.
 pub fn Client.target(client: Client) -> Target needs { std.sys.Env } fails { Client.Error } {
     let label = client.endpoint.label()
     let timeout = http.ClientTimeout {
@@ -191,28 +202,28 @@ pub fn Client.target(client: Client) -> Target needs { std.sys.Env } fails { Cli
     Target { request, secure }
 }
 
-/// Whether the target is reached over https.
+/// Returns whether the target uses https.
 pub fn Target.is_secure(target: Target) -> bool {
     target.secure
 }
 
-/// A request carrying `body` to the target.
+/// Returns a request that sends `body` to the target.
 pub fn Target.to_request(target: Target, move body: Vec<u8>) -> http.ClientRequest {
     target.request.clone().with_bytes_body(move body)
 }
 
-/// Whether `detail`, what the `http` package says of a connection it
-/// couldn't make, says the other end refused it. The package keeps only the
-/// text of the system's error, so the text is made here from the same error
-/// and compared.
+/// Returns whether `detail` describes a refused connection. `detail` is the
+/// text the `http` package reports when it can't connect. The package passes on
+/// only the text of the system error, so this function builds the same text
+/// from `ECONNREFUSED` and compares.
 priv fn is_connection_refused(detail: str) -> bool {
     detail == std.text.show(std.sys.io_of(std.os.ECONNREFUSED, ""))
 }
 
-/// Whether a request that got no response might get one if sent again.
-/// One that was refused won't, nor one answered at too great a length.
-/// Nothing listening isn't going to change in a few seconds; a network
-/// that can't be reached might.
+/// Returns whether a request that got no usable response might succeed if sent
+/// again. A refused connection is not retried, because nothing is listening and
+/// that won't change in a few seconds. An unreachable network might come back.
+/// A response over the size limit is not retried either.
 pub fn is_worth_retrying(failure: http.ClientError) -> bool {
     match failure {
         .Request { kind, .. } => !(kind is .Connect { detail } && is_connection_refused(detail)),
@@ -220,8 +231,8 @@ pub fn is_worth_retrying(failure: http.ClientError) -> bool {
     }
 }
 
-/// What went wrong with a request that got no response, without its URL,
-/// which can hold what the environment filled in.
+/// Describes why a request got no response. The text leaves out the URL, which
+/// can contain values from the environment.
 pub fn failure_text(failure: http.ClientError) -> str {
     match failure {
         .Request { kind, .. } => match kind {
@@ -248,13 +259,13 @@ pub fn failure_text(failure: http.ClientError) -> str {
     }
 }
 
-/// The start of a response that isn't what was expected.
+/// Returns the first 200 bytes of an unexpected response, for an error message.
 pub fn first_bytes(bytes: [u8]) -> str {
     std.text.from_utf8_lossy(bytes[..std.num.min(bytes.len(), 200)])
 }
 
-/// The message in an error's detail: text, a {message} or {msg}, or a list
-/// of them.
+/// Returns the message in an error's detail. The detail can be a string, an
+/// object with `message` or `msg`, or a list of these.
 priv fn detail_message(detail: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
     match detail.kind()? {
         .Str => {
@@ -277,7 +288,8 @@ priv fn detail_message(detail: std.json.Cursor) -> Option<str> fails { std.json.
     }
 }
 
-/// Whether a member of an error body says something: it isn't null or false.
+/// Returns whether a member of an error body has a value other than null or
+/// false.
 priv fn is_present(value: std.json.Cursor) -> bool fails { std.json.Bad } {
     match value.kind()? {
         .Null => false,
@@ -286,7 +298,8 @@ priv fn is_present(value: std.json.Cursor) -> bool fails { std.json.Bad } {
     }
 }
 
-/// The message in an error response that is one JSON object, cut short.
+/// Returns the message in an error response whose body is a single JSON object,
+/// shortened to 300 characters.
 priv fn detail_of(body: [u8]) -> Option<str> fails { std.json.Bad } {
     let root = std.json.Cursor.new(body)
     let whole = root
@@ -301,22 +314,23 @@ priv fn detail_of(body: [u8]) -> Option<str> fails { std.json.Bad } {
     .None
 }
 
-/// The error message, whichever of the shapes providers use: TypeSafe's
-/// detail (a string, {message}, or a validation list), OpenAI's
-/// {error: {message}}, Cloudflare's errors list, or a bare message.
+/// Returns the error message from a response body, or the start of the body if
+/// no message is found. It understands the shapes that providers use:
+/// TypeSafe's `detail` (a string, {message}, or a validation list), OpenAI's
+/// {error: {message}}, Cloudflare's `errors` list, and a bare `message`.
 pub fn error_detail(body: [u8]) -> str {
     let found: Option<Option<str>> = try detail_of(body)
     (found ?? .None) ?? first_bytes(body)
 }
 
-/// Whether `body` is one JSON value and nothing more.
+/// Returns whether `body` is a single JSON value with nothing after it.
 pub fn is_json(body: [u8]) -> bool {
     let whole = std.json.Cursor.new(body)
     let read = try whole.skip_value()
     read is .Ok(_) && whole.at_end()
 }
 
-/// The object the answers are in. Cloudflare wraps them as
+/// Returns the object that contains the answers. Cloudflare wraps it as
 /// {result: {...}, success, errors}.
 pub fn answers_object(body: [u8]) -> [u8] {
     let root = std.json.Cursor.new(body)

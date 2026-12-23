@@ -1,10 +1,11 @@
-/// Runs git. Nothing a repository's config names runs on its behalf: no file
-/// system monitor here, and the callers turn off diff drivers and text
-/// converters. Messages are in English, so a failure can be told from a
-/// directory that isn't a repository.
+/// Runs git. A repository's config can name programs for git to run, and
+/// judgelint doesn't let git run them. The file system monitor is turned off
+/// here, and callers turn off external diff drivers and textconv filters. git's
+/// messages are forced to English so that the "not a git repository" error can
+/// be recognized.
 namespace judgelint
 
-/// A git command that didn't give what was asked of it.
+/// An error from running git, or a ref that isn't safe to pass to git.
 pub enum Git.Error {
     NotRun { cause: std.sys.IoError }
     Failed { command: str, said: str }
@@ -13,7 +14,7 @@ pub enum Git.Error {
     BadRef { reference: str }
 }
 
-/// What the user is told.
+/// The message shown to the user.
 pub fn Git.Error.message(error: Git.Error) -> str {
     match error {
         .NotRun { cause } => "Couldn't run git: ${cause.kind.message()}",
@@ -24,14 +25,15 @@ pub fn Git.Error.message(error: Git.Error) -> str {
     }
 }
 
-/// git as it's run in one directory.
+/// Runs git in one directory.
 pub struct Git {
     dir: str
-    /// The environment git runs in: this process's, with messages in English.
+    /// The environment git runs in. It is this process's environment with
+    /// LC_ALL=C, so that messages are in English.
     priv env: Vec<str>
 }
 
-/// git in `dir`.
+/// A `Git` that runs in `dir`.
 pub fn Git.from_dir(dir: str) -> Git needs { std.sys.Env } {
     let env: Vec<str> = ["LC_ALL=C"]
     for (name, value) in std.sys.Env.vars() {
@@ -40,7 +42,7 @@ pub fn Git.from_dir(dir: str) -> Git needs { std.sys.Env } {
     Git { dir: dir.clone(), env }
 }
 
-/// What git writes, given `args`, however it ends.
+/// Runs git with `args` and returns its output, whatever its exit status.
 priv fn Git.run(git: Git, args: [str]) -> std.sys.BytesOutput needs { std.sys.Process } fails { std.sys.IoError } {
     let command = std.sys.command("git")
     command.args = ["-c", "core.fsmonitor=false", "-c", "core.quotePath=false"]
@@ -50,32 +52,33 @@ priv fn Git.run(git: Git, args: [str]) -> std.sys.BytesOutput needs { std.sys.Pr
     std.sys.run_bytes(command, 0)?
 }
 
-/// Whether a command ended well.
+/// Whether a command exited with status 0.
 priv fn succeeded(ran: std.sys.BytesOutput) -> bool {
     ran.status is .Code { code } && code == 0
 }
 
-/// The first line of what a command said went wrong.
+/// The first line of a command's stderr, trimmed.
 pub fn first_line(stderr: [u8]) -> str {
     let said = std.text.from_utf8_lossy(stderr).trim()
     let end = said.find("\n") ?? said.len()
     said[..end].trim()
 }
 
-/// What git prints, or an error with the first line of what it said went wrong.
+/// git's stdout. Fails with the first line of stderr if git exits with an
+/// error.
 pub fn Git.output(git: Git, args: [str]) -> Vec<u8> needs { std.sys.Process } fails { Git.Error } {
     let ran = git.run(args) catch { cause => fail .NotRun { cause } }
     if !succeeded(ran) { fail .Failed { command: args[0].clone(), said: first_line(ran.stderr) } }
     ran.stdout
 }
 
-/// Whether git succeeds, given `args`. What it says is dropped.
+/// Whether git exits with status 0 for `args`. Its output is discarded.
 pub fn Git.succeeds(git: Git, args: [str]) -> bool needs { std.sys.Process } {
     let ran: Option<std.sys.BytesOutput> = try git.run(args)
     ran is .Some(done) && succeeded(done)
 }
 
-/// Whether `dir` or a directory above it has a .git.
+/// Whether `dir` or a directory above it contains `.git`.
 priv fn in_repository(dir: str) -> bool needs { std.sys.Fs } {
     let at = dir.clone()
     loop {
@@ -86,8 +89,8 @@ priv fn in_repository(dir: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-/// The paths in a NUL-separated list, sorted, each once. A name that isn't
-/// UTF-8 is left out.
+/// The paths in a NUL-separated list, sorted and without duplicates. A path
+/// that isn't valid UTF-8 is left out.
 priv fn sorted_paths(list: [u8]) -> Vec<str> {
     let paths: Vec<str> = Vec.with_capacity(std.bytes.count_byte(list, 0))
     let at = 0
@@ -101,9 +104,10 @@ priv fn sorted_paths(list: [u8]) -> Vec<str> {
     paths
 }
 
-/// In a git repository, the files git tracks, and those it would add when
-/// `untracked`. None outside a repository. Any other failure is an error,
-/// since without the list an ignored file could be sent.
+/// The files git tracks, or none outside a git repository. With `WorkingTree`,
+/// the list also has the untracked files that aren't ignored. Any other failure
+/// is an error, because without the list an ignored file could be sent to a
+/// model.
 pub fn Git.files(git: Git, holds: Project.Holds) -> Option<Vec<str>> needs { std.sys.Process, std.sys.Fs } fails { Git.Error } {
     let args: Vec<str> = ["ls-files", "-z", "--cached"]
     if holds == .WorkingTree {
@@ -112,28 +116,29 @@ pub fn Git.files(git: Git, holds: Project.Holds) -> Option<Vec<str>> needs { std
     }
     let ran = git.run(args) catch {
         cause => {
-            // No git, and no repository it was needed for.
+            // git isn't installed, and the directory isn't in a repository, so
+            // the list isn't needed.
             if cause.kind == .NotFound && !in_repository(git.dir) { return .None }
             fail .NoListing { cause }
         },
     }
     if !succeeded(ran) {
         let said = first_line(ran.stderr)
-        // git has one exit status for every fatal error. Only its words
-        // tell a directory outside a repository from a listing that failed.
+        // git uses the same exit status for every fatal error, so the message
+        // is the only way to tell "not a repository" from a failed listing.
         if said.contains("not a git repository") { return .None }
         fail .ListingFailed { said }
     }
     .Some(sorted_paths(ran.stdout))
 }
 
-/// Whether a byte can be in the name of a branch, tag or commit.
+/// Whether a byte is allowed in the name of a branch, tag or commit.
 priv fn is_ref_byte(b: u8) -> bool {
     std.text.is_ascii_alnum(b) || b == '.' || b == '_' || b == '/' || b == '~' || b == '^' || b == '-'
 }
 
-/// Fails unless `reference` is a branch, tag, or commit (HEAD~1 too), and
-/// nothing git could read as an option or a range.
+/// Fails unless `reference` looks like a branch, tag or commit, including forms
+/// such as HEAD~1. Anything git could read as an option or a range is rejected.
 pub fn check_ref(reference: str) fails { Git.Error } {
     let named = !reference.is_empty() && std.text.is_ascii_alnum(reference.byte(0))
     if !named || reference.skip_bytes(0, is_ref_byte) != reference.len() || reference.contains("..") {
@@ -141,25 +146,27 @@ pub fn check_ref(reference: str) fails { Git.Error } {
     }
 }
 
-/// A commit's files, read from git rather than the working tree: the base
-/// branch a pull request is checked against, whose config the pull request
-/// can't change, or the pull request's own commit.
+/// The files of one commit, read through git and not from the working tree. It
+/// is used for the base branch of a pull request, so that the pull request
+/// can't change the config it is checked with, and for the pull request's
+/// commit.
 pub struct Commit {
     reference: str
-    /// Where git runs; the paths are relative to it.
+    /// The `Git` that reads the commit. Paths are relative to its directory.
     priv git: Git
-    /// Regular files under the working directory, as paths relative to it, sorted.
+    /// The regular files under git's directory, as sorted paths relative to it.
     priv files: Vec<str>
 }
 
-/// The commit `reference` names, as git in its directory sees it.
+/// Loads the list of files in the commit that `reference` names.
 pub fn Commit.load(git: Git, reference: str) -> Commit needs { std.sys.Process } fails { Git.Error } {
     check_ref(reference)?
     let listing = git.output(["ls-tree", "-r", "-z", reference.clone()])?
     let files: Vec<str> = []
-    // A name that isn't UTF-8 isn't one of the project's files.
+    // `sorted_paths` drops names that aren't UTF-8, so those files are not part
+    // of the project.
     for entry in sorted_paths(listing) {
-        // Plain and executable files; not links or submodules.
+        // Regular and executable files only. Links and submodules are skipped.
         if (entry.starts_with("100644 blob") || entry.starts_with("100755 blob")) && (try entry.find("\t")) is .Ok(tab) {
             files.push(entry[tab + 1..].clone())
         }
@@ -173,7 +180,8 @@ priv fn Commit.contains(commit: Commit, path: str) -> bool {
     (try commit.files.binary_search(path)) is .Ok(_)
 }
 
-/// A file's size at the commit, or none when it has no such file.
+/// The size of the file at `path` in the commit, or none if the commit has no
+/// such file.
 pub fn Commit.size(commit: Commit, path: str) -> Option<u64> needs { std.sys.Process } fails { Git.Error } {
     if !commit.contains(path) { return .None }
     let printed = commit.git.output(["cat-file", "-s", "${commit.reference}:./$path"])?
@@ -182,7 +190,8 @@ pub fn Commit.size(commit: Commit, path: str) -> Option<u64> needs { std.sys.Pro
     .Some(size)
 }
 
-/// A file's contents at the commit, or none when it has no such file.
+/// The contents of the file at `path` in the commit, or none if the commit has
+/// no such file.
 pub fn Commit.read(commit: Commit, path: str) -> Option<Vec<u8>> needs { std.sys.Process } fails { Git.Error } {
     let inside = path.strip_prefix("./") ?? path.clone()
     if !commit.contains(inside) { return .None }

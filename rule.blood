@@ -1,16 +1,17 @@
-/// One convention, asked of a file as a single yes/no question or choice.
-/// Rules come from specs (see spec.blood): a bullet in a CONVENTIONS.md or
-/// README, or a file in .judgelint/rules with a question in its frontmatter.
+/// One convention, put to the model as a single yes/no question or choice
+/// about a file. Rules come from specs (see spec.blood). A rule is a bullet in
+/// a CONVENTIONS.md or README, or a file in .judgelint/rules with a question
+/// in its frontmatter.
 ///
-/// A window rule asks about each range of lines, so a finding says where it
-/// is; a file rule asks once about the whole file; a directory rule asks
-/// once about each directory its paths match, with all of the directory's
-/// files. A `fail_when: no` rule is about the whole file by default.
-/// `context` globs name files the model reads alongside, which are never
-/// judged themselves.
+/// A window rule asks about each range of lines, so a finding can give its
+/// location. A file rule asks once about the whole file. A directory rule
+/// asks once about each directory its paths match, and sends all of that
+/// directory's files. A `fail_when: no` rule is a file rule by default.
+/// `context` globs name files that the model reads with the code. Context
+/// files aren't judged.
 namespace judgelint
 
-/// How much of the code one question is about.
+/// How much code one question covers.
 @derive(Copy, Eq)
 pub enum Scope {
     Window
@@ -33,14 +34,14 @@ pub fn Severity.name(severity: Severity) -> str {
     }
 }
 
-/// What an example should be judged as.
+/// The verdict an example should get.
 @derive(Copy, Eq)
 pub enum Expected {
     Pass
     Fail
 }
 
-/// The name in reports and in example directories.
+/// The name used in reports and for the pass/ and fail/ example directories.
 pub fn Expected.name(expected: Expected) -> str {
     match expected {
         .Pass => "pass",
@@ -48,51 +49,55 @@ pub fn Expected.name(expected: Expected) -> str {
     }
 }
 
-/// A first and last line, both counted from 1.
+/// A range of lines. `first` and `last` are both counted from 1.
 @derive(Copy, Eq)
 pub struct Lines {
     first: u64
     last: u64
 }
 
-/// A rule's place in the list of rules.
+/// A rule's index in the list of rules.
 @derive(Copy, Eq, std.arena.Ordinal)
 pub struct RuleId {
     priv raw: u32
 }
 
 /// A Bad or Good code block under a spec's bullet. `judgelint test` judges it
-/// like a file in the rule's fail/ or pass/ examples.
+/// the same way as a file in the rule's fail/ or pass/ examples.
 pub struct InlineExample {
     expected: Expected
     code: str
     line: u64
-    /// The language its fence names.
+    /// The language named on the code block's opening fence.
     language: Option<str>
 }
 
-/// The file name the model sees.
+/// The file name shown to the model, "example" plus the language as an
+/// extension.
 pub fn InlineExample.name(example: InlineExample) -> str {
     if example.language is .Some(language) { "example.$language" } else { "example" }
 }
 
-/// What a rule puts to the model.
+/// What a rule asks the model.
 pub enum Asks {
-    /// A question, asked exactly as written.
+    /// A question, sent as written.
     Question { text: str }
-    /// A spec's bullet, asked whether the code breaks it.
+    /// A spec's bullet. The model is asked whether the code breaks it.
     Convention { text: str }
 }
 
-/// The answer that fails a rule, as its frontmatter gives it.
+/// The `fail_when` value from a rule's frontmatter, which is the answer that
+/// fails the rule.
 pub enum FailWhen {
     Yes
     No
-    /// Something else, which a rule made from it refuses; `found` is it, as JSON.
+    /// Any other value, which `Rule.new` refuses. `found` is the value as
+    /// JSON.
     Neither { found: str }
 }
 
-/// A spec's or rule file's frontmatter, and what a spec's bullet adds.
+/// The frontmatter of a spec or rule file. For a spec, each bullet also fills
+/// in fields such as the id, convention and message.
 pub struct Frontmatter {
     id: Option<str> = .None
     question: Option<str> = .None
@@ -109,12 +114,12 @@ pub struct Frontmatter {
     message: Option<str> = .None
 }
 
-/// Rules that can't be read from what was written.
+/// A reason the rules can't be loaded.
 pub enum Rule.Error {
     Yaml { bad: BadYaml }
     Pattern { bad: BadPattern }
     NeedsQuestion { source: str }
-    /// `fail_when` set to something other than yes or no; `found` is it, as JSON.
+    /// `fail_when` is neither yes nor no. `found` is its value as JSON.
     BadFailWhen { source: str, found: str }
     BadThreshold { source: str }
     NoFrontmatter { path: str }
@@ -125,7 +130,7 @@ pub enum Rule.Error {
     Unread { bad: Project.Error }
 }
 
-/// What the user is told.
+/// The message shown to the user.
 pub fn Rule.Error.message(error: Rule.Error) -> str {
     match error {
         .Yaml { bad } => bad.message(),
@@ -146,8 +151,8 @@ priv const FRONTMATTER_KEYS: [str; 15] = [
     "context", "severity", "threshold", "message", "type",
 ]
 
-/// The scope at `scope`, or the one its older name `cohort` gives. Both
-/// are checked when both are there.
+/// The rule's scope, from `scope` or from `cohort`, the key's older name.
+/// `scope` wins when both are set, but a bad value in either is an error.
 priv fn scope_of(fields: Fields) -> Option<Scope> fails { BadYaml } {
     let scope: Option<Scope> = match fields.text(fields.root, "scope")? {
         .Some("window") => .Some(.Window),
@@ -165,7 +170,8 @@ priv fn scope_of(fields: Fields) -> Option<Scope> fails { BadYaml } {
     if scope.is_some() { scope } else { cohort }
 }
 
-/// The failing answer. YAML may read yes and no as booleans.
+/// The value of `fail_when`. An unquoted yes or no is a YAML boolean, so
+/// booleans are accepted as well as the quoted words.
 priv fn fail_when_of(fields: Fields) -> Option<FailWhen> {
     let node = fields.value(fields.root, "fail_when")?
     if fields.is_unquoted(node) && fields.doc.as_bool(node) is .Some(flag) { return .Some(if flag { .Yes } else { .No }) }
@@ -176,7 +182,7 @@ priv fn fail_when_of(fields: Fields) -> Option<FailWhen> {
     .Some(.Neither { found: found.to_str() ?? "" })
 }
 
-/// Everything in the frontmatter but `fail_when`.
+/// Reads every frontmatter key except `fail_when`, and refuses unknown keys.
 priv fn frontmatter_settings(fields: Fields) -> Frontmatter fails { BadYaml } {
     if fields.root is .Some(root) { fields.allow_only(root, FRONTMATTER_KEYS)? }
     let at = fields.root
@@ -202,7 +208,7 @@ priv fn frontmatter_settings(fields: Fields) -> Frontmatter fails { BadYaml } {
     }
 }
 
-/// The frontmatter written as `yaml` in the file at `path`.
+/// Parses `yaml`, the frontmatter of the file at `path`.
 pub fn Frontmatter.parse(yaml: str, path: str) -> Frontmatter fails { Rule.Error } {
     let fields = Fields.parse(yaml, path) catch { bad => fail .Yaml { bad } }
     let data = frontmatter_settings(fields) catch { bad => fail .Yaml { bad } }
@@ -210,7 +216,6 @@ pub fn Frontmatter.parse(yaml: str, path: str) -> Frontmatter fails { Rule.Error
     data
 }
 
-/// One rule.
 pub struct Rule {
     id: str
     asks: Asks
@@ -226,20 +231,22 @@ pub struct Rule {
     message: str
     source: str
     examples_dir: str
-    /// A spec's body, which the model reads alongside the file.
+    /// The body of the spec, which is sent to the model with the file.
     prose: Option<str>
     inline_examples: Vec<InlineExample>
-    /// The id as a question key: letters, digits and underscores.
+    /// The id in the form used for question keys, with only letters, digits
+    /// and underscores.
     question_key: str
 }
 
-/// The text trimmed, or none when it's blank.
+/// The trimmed text, or `.None` when it's missing or blank.
 priv fn nonblank(value: Option<str>) -> Option<str> {
     let trimmed = (value?).trim()
     if trimmed.is_empty() { .None } else { .Some(trimmed) }
 }
 
-/// The first paragraph of a rule file's body that isn't a heading, on one line.
+/// The first paragraph of a rule file's body that isn't a heading, joined
+/// into one line.
 priv fn first_paragraph(body: str) -> Option<str> {
     let paragraph: Vec<str> = []
     for line in body.lines() {
@@ -261,7 +268,8 @@ priv fn file_stem(path: str) -> str {
     if dot == 0 { name } else { name[..dot].clone() }
 }
 
-/// `id` with everything but letters, digits and underscores made underscores.
+/// Returns `id` with each character that isn't an ASCII letter, a digit or an
+/// underscore replaced by an underscore.
 priv fn question_key_of(id: str) -> str {
     let key = ""
     for c in id.chars() {
@@ -271,9 +279,10 @@ priv fn question_key_of(id: str) -> str {
     key
 }
 
-/// A rule from its frontmatter. `source` is the file it's written in and
-/// `body` the text after a rule file's frontmatter, which gives the message
-/// when nothing else does. `prose` is a spec's body.
+/// Builds a rule from its frontmatter. `source` is the file the rule is
+/// written in. `body` is the text after a rule file's frontmatter, and
+/// supplies the message when the frontmatter has none. `prose` is a spec's
+/// body.
 pub fn Rule.new(
     move data: Frontmatter,
     source: str,
@@ -330,12 +339,12 @@ pub fn Rule.is_error(rule: Rule) -> bool {
     rule.severity == .Error
 }
 
-/// Whether the rule governs `path`.
+/// Whether the rule applies to `path`.
 pub fn Rule.applies_to(rule: Rule, path: str) -> bool {
     rule.paths.is_match(path) && !rule.excludes.is_match(path)
 }
 
-/// The directories a directory rule governs.
+/// The directories a directory rule applies to, sorted.
 pub fn Rule.directories(rule: Rule, project: Project) -> Vec<str> needs { std.sys.Fs, std.os.Libc } fails { BadPattern } {
     let found: Vec<str> = []
     for pattern in rule.paths.to_raw() {
@@ -353,9 +362,10 @@ pub fn Rule.is_convention(rule: Rule) -> bool {
     rule.asks is .Convention { .. }
 }
 
-/// Appends the ranges to ask about in a source of `line_count` lines:
-/// windows of `size` lines, or the whole file or directory, even an empty
-/// one, which can still break a rule.
+/// Appends the ranges to ask about for a file or directory of `line_count`
+/// lines. A window rule gets windows of `size` lines. Any other rule gets one
+/// range for the whole file or directory, including an empty one, because an
+/// empty file can still break a rule.
 pub fn Rule.push_ranges(rule: Rule, mut into: Vec<Lines>, line_count: u64, size: u64) {
     if rule.scope == .Window {
         push_windows(mut into, line_count, size)
@@ -364,7 +374,8 @@ pub fn Rule.push_ranges(rule: Rule, mut into: Vec<Lines>, line_count: u64, size:
     }
 }
 
-/// The probability the code breaks the rule, from the probability of yes.
+/// The probability that the code breaks the rule, given the probability of a
+/// yes answer.
 pub fn Rule.violation_probability(rule: Rule, yes: f64) -> f64 {
     if rule.fail_when_yes { yes } else { 1.0 - yes }
 }

@@ -1,7 +1,7 @@
-/// Tests for sending what a plan asks.
+/// Tests for sending a plan's requests.
 namespace judgelint
 
-test "a file that changes or goes after planning is not sent" {
+test "a file that is changed or deleted after planning is not sent" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc, std.tasks.PoolTasks } {
         provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, http.LiteralLookup, std.sys.TlsRoots.Empty } {
             let dir = std.test.TempDir.with_prefix("judgelint")?
@@ -37,17 +37,18 @@ test "a file that changes or goes after planning is not sent" {
     }
 }
 
-/// A request that failed with `kind` before any response.
+/// Returns the result of a request that failed with `kind` before any response
+/// arrived.
 priv fn failed_with(move kind: http.RequestError) -> Result<http.ClientResponse, http.ClientError> {
     .Err(.Request { method: .Post, url: "http://127.0.0.1:1/", kind })
 }
 
-/// A response with `status` and nothing else.
+/// Returns a response that has `status` and no headers or body.
 priv fn answered_with(status: u16) -> Result<http.ClientResponse, http.ClientError> {
     .Ok(http.ClientResponse { status })
 }
 
-test "a status worth another try is sent again after half a second, then twice as long, three times" {
+test "a retryable status is retried three times, after 0.5, 1 and 2 seconds" {
     provide { std.sys.Env.Test } {
         let client = test_models(test_config("")?)?[ModelId.of(0)].client
         for status in RETRY_STATUSES {
@@ -64,7 +65,7 @@ test "a status worth another try is sent again after half a second, then twice a
     }
 }
 
-test "a response that says how long to wait is obeyed, up to thirty seconds" {
+test "a Retry-After header sets the wait, up to thirty seconds" {
     provide { std.sys.Env.Test } {
         let client = test_models(test_config("")?)?[ModelId.of(0)].client
         let asked: Vec<(str, i64)> = [("7", 7000), ("0", 0), ("0.25", 250), ("900", 30000), ("-1", 0)]
@@ -81,7 +82,7 @@ test "a response that says how long to wait is obeyed, up to thirty seconds" {
     }
 }
 
-test "a request with no response is sent again after two seconds, four and eight, unless it was refused" {
+test "a request with no response is retried after 2, 4 and 8 seconds unless the connection was refused" {
     provide { std.sys.Env.Test } {
         let client = test_models(test_config("")?)?[ModelId.of(0)].client
         for attempt in 1..=3 {
@@ -98,7 +99,7 @@ test "a request with no response is sent again after two seconds, four and eight
     }
 }
 
-test "nothing listening fails the run once, at once, and nothing is cached" {
+test "a refused connection fails the run without a retry and caches nothing" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc, std.tasks.PoolTasks } {
         provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, http.LiteralLookup, std.sys.TlsRoots.Empty } {
             let dir = std.test.TempDir.with_prefix("judgelint")?
@@ -122,7 +123,7 @@ test "nothing listening fails the run once, at once, and nothing is cached" {
             let started = std.sys.Clock.now()
             let sent = try send(run, mut plan, mut usage)
             assert sent is .Err(.Ask { bad: .Unreachable { .. } })
-            // Sent again, it would have waited two seconds of the test's clock first.
+            // A retry would have advanced the simulated clock by two seconds.
             assert std.sys.Clock.now() - started < 1_000_000_000
             assert usage.requests == 0
             assert !(std.sys.Fs.exists(cache_path) ?? false)
@@ -130,28 +131,28 @@ test "nothing listening fails the run once, at once, and nothing is cached" {
     }
 }
 
-/// What came of sending a project's requests to the model on loopback.
+/// The result of sending a project's requests to the test model on loopback.
 struct ModelRun {
     sent: Result<(), SendError>
     served: TestModel.Served
-    /// Requests whose answers were read.
+    /// The number of requests whose answers were read.
     answered: u64
-    /// Jobs settled.
+    /// The number of jobs that reached `Settled`.
     settled: u64
-    /// Requests the same files need when planned again, from the cache the
-    /// run left.
+    /// The number of requests the same files need when they are planned again
+    /// with the cache from this run.
     left: u64 = 0
 }
 
-/// A config with one model, on loopback at `port`.
+/// Returns a config with one model, on loopback at `port`.
 priv fn model_config(port: u16) -> Config needs { std.sys.Env } fails { Config.Error } {
     let entry = "models:\n  - api_base: http://127.0.0.1:$port\n    model: m\n    protocol: decisions\n    auth: none\n"
     Config.parse(.Some(entry), ".judgelint.yml", .None)?
 }
 
-/// Plans `paths` in the project at `root` under one rule and sends the plan
-/// to a model served on `listener`, at `port`, that treats the odd request
-/// as `odd`.
+/// Plans `paths` in the project at `root` with one rule and sends the plan to a
+/// test model that serves on `listener`, at `port`. The model handles the odd
+/// request as `odd` says.
 priv fn send_to_model(root: str, paths: [str], listener: std.os.Fd, port: u16, odd: TestModel.Odd) -> ModelRun
     needs {
         http.HostLookup, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process,
@@ -182,8 +183,8 @@ priv fn send_to_model(root: str, paths: [str], listener: std.os.Fd, port: u16, o
     ModelRun { sent, served: served?, answered: usage.requests, settled }
 }
 
-/// How many requests `paths` need when planned again with the cache a run
-/// left in the project at `root`.
+/// Returns the number of requests `paths` need when they are planned again with
+/// the cache that a run left in the project at `root`.
 priv fn requests_left(root: str, paths: [str], port: u16) -> u64
     needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc }
     fails { Config.Error, Rule.Error, Client.Error, Cache.Error, Project.Error, PlanFailure }
@@ -202,8 +203,8 @@ priv fn requests_left(root: str, paths: [str], port: u16) -> u64
     plan.requests.len()
 }
 
-/// Sends requests for `count` files, the first of them the odd one, to a
-/// model on loopback that treats it as `odd`.
+/// Sends requests for `count` files to a test model on loopback. The first file
+/// is the odd one, and the model handles its request as `odd` says.
 priv fn model_run(count: u64, odd: TestModel.Odd) -> ModelRun
     needs {
         http.HostLookup, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process,
@@ -224,7 +225,7 @@ priv fn model_run(count: u64, odd: TestModel.Odd) -> ModelRun
     found
 }
 
-test "an answer is settled and cached" {
+test "an answered request settles its job and is cached" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc, std.tasks.PoolTasks } {
         provide { http.LiteralLookup, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty } {
             let found = model_run(3, .Plain)?
@@ -235,7 +236,7 @@ test "an answer is settled and cached" {
     }
 }
 
-test "a request the model was too busy for is sent again, and its answer kept" {
+test "a request answered with 503 is retried and its answer is saved" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc, std.tasks.PoolTasks } {
         provide { http.LiteralLookup, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty } {
             let found = model_run(3, .BusyOnce)?
@@ -246,10 +247,10 @@ test "a request the model was too busy for is sent again, and its answer kept" {
     }
 }
 
-// The model holds the first request until the other 39 have arrived. A
-// sender that waited for its first 32 before starting more would never
-// send the last eight.
-test "one slow response holds up only itself" {
+// The model delays its response to the first request until the other 39 have
+// arrived. A sender that waited for its first 32 responses before starting more
+// requests would never send the last eight.
+test "a slow response doesn't delay other requests" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc, std.tasks.PoolTasks } {
         provide { http.LiteralLookup, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty } {
             let found = model_run(40, .Late { others: 39 })?
@@ -260,7 +261,7 @@ test "one slow response holds up only itself" {
     }
 }
 
-test "a request that fails for good leaves the answers that came back saved" {
+test "answers are saved when a later request fails" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc, std.tasks.PoolTasks } {
         provide { http.LiteralLookup, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty } {
             let found = model_run(5, .Denied { others: 4 })?
@@ -271,7 +272,7 @@ test "a request that fails for good leaves the answers that came back saved" {
     }
 }
 
-test "an answer that isn't JSON fails the run, and the others are kept" {
+test "a response that isn't JSON fails the run and the other answers are saved" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc, std.tasks.PoolTasks } {
         provide { http.LiteralLookup, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty } {
             let found = model_run(3, .NotJson)?

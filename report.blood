@@ -1,10 +1,10 @@
-/// Prints results as text, JSON, GitHub Actions annotations or SARIF. Data
-/// goes to stdout; anything else goes to stderr.
+/// Prints results as text, JSON, GitHub Actions annotations or SARIF. Results
+/// are written to stdout and everything else to stderr.
 namespace judgelint
 
 pub const VERSION: str = "0.2.4"
 
-/// How a report is written.
+/// The format of a report.
 @derive(Copy, Eq, cli.Value)
 pub enum Format {
     Text
@@ -17,12 +17,12 @@ pub enum Format {
 @derive(Copy)
 pub struct Reporter {
     format: Format
-    /// Colors the text format; the others are never colored.
+    /// Colors for the text format. The other formats aren't colored.
     paint: Paint
     rules: view std.arena.Arena<RuleId, Rule>
 }
 
-/// How many verdicts came out each way.
+/// The number of verdicts with each status.
 @derive(Copy)
 priv struct Tally {
     priv violation: u64 = 0
@@ -49,10 +49,10 @@ priv fn Tally.from_verdicts(verdicts: [Verdict]) -> Tally {
     tally
 }
 
-/// Appends `text` as a JSON string, with each `#` after another written as
-/// `\u0023`. CI systems read a command from `##` anywhere in a line, like
-/// `##[error]` or `##vso[`, and a file name can hold one; the escape reads
-/// back the same.
+/// Appends `text` as a JSON string, with the second `#` of each `##` written as
+/// `\u0023`. CI systems read a command from `##` anywhere in a line, such as
+/// `##[error]` or `##vso[`, and a file name can contain `##`. A JSON parser
+/// decodes the escape back to `#`.
 pub fn push_json_string(mut out: std.bytes.Bytes, text: str) {
     let from = out.len()
     std.json.push_str(mut out, text)
@@ -71,20 +71,22 @@ pub fn push_json_string(mut out: std.bytes.Bytes, text: str) {
     }
 }
 
-/// Appends the run's requests, tokens and cost as a JSON object's members.
+/// Appends the `usage` member of a JSON report, with the run's requests, input
+/// tokens and cost.
 priv fn push_usage(mut out: std.bytes.Bytes, usage: Usage) {
     out.push_str("  \"usage\": {\n    \"requests\": ${usage.requests},\n    \"input_tokens\": ${usage.input_tokens},\n    \"cost_usd\": ")
     if usage.cost_usd() is .Some(cost) { push_json_number(mut out, cost) } else { out.push_str("null") }
     out.push_str("\n  },\n")
 }
 
-/// The parts of a finding that are the same for every verdict of a rule.
+/// The JSON of a finding that is the same for every verdict of a rule.
 priv struct RuleJson {
     priv head: Vec<u8>
     priv message: Vec<u8>
 }
 
-/// The JSON every finding of `rule` starts with, and its message.
+/// Builds the JSON for the rule, severity and message members of a finding of
+/// `rule`.
 priv fn RuleJson.from_rule(rule: Rule) -> RuleJson {
     let head = std.bytes.Bytes.new()
     head.push_str("      \"rule\": ")
@@ -124,8 +126,8 @@ priv fn push_finding(mut out: std.bytes.Bytes, verdict: Verdict, rule: RuleJson)
     out.push_str("\n    }")
 }
 
-/// Writes the verdicts as the last member of a JSON report, one at a
-/// time: a run's can be many.
+/// Writes the verdicts as the last member of a JSON report. Each verdict is
+/// written before the next is encoded, because a run can have a great many.
 priv fn Reporter.findings(reporter: Reporter, mut out: std.io.StdoutWriter, name: str, verdicts: [Verdict], mut text: std.bytes.Bytes)
     needs { std.sys.Stdio }
     fails { std.sys.IoError }
@@ -142,8 +144,9 @@ priv fn Reporter.findings(reporter: Reporter, mut out: std.io.StdoutWriter, name
     out.write_bytes(text)?
 }
 
-/// The line that breaks the rule, or the range asked about; for a
-/// directory, the file in it.
+/// The text of a verdict's place. It is the line that breaks the rule, or the
+/// range asked about when no line is known. For a directory it is the file
+/// inside the directory.
 priv fn place_of(verdict: Verdict) -> str {
     match verdict.place {
         .Some(.Member { file }) => clean(file.strip_prefix("${verdict.path}/") ?? file.clone()),
@@ -153,19 +156,21 @@ priv fn place_of(verdict: Verdict) -> str {
     }
 }
 
-/// A verdict's probability to two places, or a dash when it has none.
+/// A verdict's probability to two decimal places, or a dash when the verdict
+/// has no probability.
 priv fn probability_of(verdict: Verdict) -> str {
     if verdict.probability is .Some(p) { std.text.fmt_f64_fixed_ties_even(p, 2) } else { "  - " }
 }
 
-/// `text` in a style, padded to `width` outside it, so columns line up
-/// colored or not.
+/// Returns `text` in `style`, padded to `width`. The padding is added outside
+/// the color codes, so columns line up with colors on or off.
 priv fn Reporter.cell(reporter: Reporter, text: str, width: u64, style: Style) -> str {
     let count = std.text.char_count(text)
     "${reporter.paint.styled(text, style)}${" ".repeat(if width > count { width - count } else { 0 })}"
 }
 
-/// Errors are red, warnings and uncertain findings yellow, the rest dim.
+/// The color of a verdict's line. Errors are red, warnings and uncertain
+/// findings are yellow, and other verdicts are dim.
 priv fn Reporter.tone(reporter: Reporter, verdict: Verdict) -> Style {
     match verdict.status {
         .Uncertain => .Yellow,
@@ -177,7 +182,7 @@ priv fn Reporter.tone(reporter: Reporter, verdict: Verdict) -> Style {
     }
 }
 
-/// One finding's line in the text format.
+/// The line for one finding in the text format.
 priv fn Reporter.line(reporter: Reporter, verdict: Verdict, width: u64, places: u64) -> str {
     let rule = reporter.rules[verdict.rule]
     let label = if verdict.status == .Violation { rule.severity.name() } else { verdict.status.name() }
@@ -196,7 +201,8 @@ priv fn Reporter.line(reporter: Reporter, verdict: Verdict, width: u64, places: 
     "  $status $id  $place ${reporter.paint.styled(probability_of(verdict), tone)}  ${clean(rule.message)}\n"
 }
 
-/// The last line of the text format: how many files, and how they came out.
+/// The last line of the text format, with the number of files and the counts by
+/// status.
 priv fn Reporter.summary(reporter: Reporter, verdicts: [Verdict], file_count: u64) -> str {
     let counts = Tally.from_verdicts(verdicts)
     let tone: Style = if counts.violation == 0 { .BoldGreen } else { .BoldRed }
@@ -209,14 +215,15 @@ priv fn Reporter.summary(reporter: Reporter, verdicts: [Verdict], file_count: u6
     "${std.text.join(parts, ", ")}\n"
 }
 
-/// The verdicts that aren't passes, grouped by path in the order paths
-/// first appear.
+/// The indexes of the verdicts that aren't passes, grouped by path. Groups are
+/// in the order the paths first appear.
 priv fn by_path(verdicts: [Verdict]) -> Vec<Vec<u64>> {
     let groups: Vec<Vec<u64>> = []
     let group_of: std.Map<str, u64> = std.Map.new()
     for i in 0..verdicts.len() {
         if verdicts[i].status == .Pass { continue }
-        // Consecutive verdicts usually share a path.
+        // Consecutive verdicts usually share a path, so the last group is
+        // checked before the map.
         let last = groups.len()
         let found = if last > 0 && verdicts[groups[last - 1][0]].path == verdicts[i].path {
             last - 1
@@ -232,7 +239,8 @@ priv fn by_path(verdicts: [Verdict]) -> Vec<Vec<u64>> {
     groups
 }
 
-/// The text format: each file's findings under its path, then a summary.
+/// Writes the text format, which lists each file's findings under its path and
+/// ends with a summary.
 priv fn Reporter.text(reporter: Reporter, mut out: std.io.StdoutWriter, verdicts: [Verdict], file_count: u64)
     needs { std.sys.Stdio }
     fails { std.sys.IoError }
@@ -254,14 +262,16 @@ priv fn Reporter.text(reporter: Reporter, mut out: std.io.StdoutWriter, verdicts
     out.write_str(reporter.summary(verdicts, file_count))?
 }
 
-/// Escapes text for a GitHub Actions workflow command.
+/// Escapes text for a GitHub Actions workflow command. A property value also
+/// has `:` and `,` escaped.
 priv fn escape_command(text: str, property: bool) -> str {
     let escaped = text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
     if property { escaped.replace(":", "%3A").replace(",", "%2C") } else { escaped }
 }
 
-/// A GitHub Actions workflow command, which shows up on the pull
-/// request's lines, or nothing for a verdict that isn't a finding.
+/// A GitHub Actions workflow command for a verdict, which GitHub shows on the
+/// lines of the pull request. Returns none for a verdict that isn't a violation
+/// or uncertain.
 priv fn Reporter.annotation(reporter: Reporter, verdict: Verdict) -> Option<str> {
     let rule = reporter.rules[verdict.rule]
     let level = match verdict.status {
@@ -284,7 +294,7 @@ priv fn Reporter.annotation(reporter: Reporter, verdict: Verdict) -> Option<str>
     .Some("::$level ${std.text.join(properties, ",")}::$message\n")
 }
 
-/// Appends the run's findings as SARIF results.
+/// Appends the verdicts at the indexes in `shown` as SARIF results.
 priv fn Reporter.push_sarif_results(reporter: Reporter, mut out: std.bytes.Bytes, verdicts: [Verdict], shown: [u64]) {
     for i in 0..shown.len() {
         let verdict = verdicts[shown[i]]
@@ -310,7 +320,7 @@ priv fn Reporter.push_sarif_results(reporter: Reporter, mut out: std.bytes.Bytes
     }
 }
 
-/// The run's findings as SARIF, for code scanning.
+/// The run's violations and uncertain findings as SARIF, for code scanning.
 priv fn Reporter.sarif(reporter: Reporter, verdicts: [Verdict]) -> std.bytes.Bytes {
     let shown: Vec<u64> = [i for i in 0..verdicts.len() if verdicts[i].status == .Violation || verdicts[i].status == .Uncertain]
     let rules: Vec<RuleId> = []
@@ -335,7 +345,7 @@ priv fn Reporter.sarif(reporter: Reporter, verdicts: [Verdict]) -> std.bytes.Byt
     out
 }
 
-/// Reports a check of `file_count` files and directories.
+/// Writes the report of a check of `file_count` files and directories.
 pub fn Reporter.check(reporter: Reporter, mut out: std.io.StdoutWriter, verdicts: [Verdict], config: Config, file_count: u64, usage: Usage)
     needs { std.sys.Stdio }
     fails { std.sys.IoError }
@@ -366,7 +376,8 @@ pub fn Reporter.check(reporter: Reporter, mut out: std.io.StdoutWriter, verdicts
     }
 }
 
-/// The examples of one rule after another, in the order rules first appear.
+/// The indexes of the examples, grouped by rule. Groups are in the order the
+/// rules first appear.
 priv fn by_rule(examples: [Verdict]) -> Vec<Vec<u64>> {
     let groups: Vec<Vec<u64>> = []
     for i in 0..examples.len() {
@@ -377,8 +388,8 @@ priv fn by_rule(examples: [Verdict]) -> Vec<Vec<u64>> {
     groups
 }
 
-/// The text report of `judgelint test`: each rule's examples and how they
-/// were judged, then how many were judged correctly.
+/// Writes the text report of `judgelint test`. It lists each rule's examples
+/// with how each was judged, then the number judged correctly.
 priv fn Reporter.fixtures_text(reporter: Reporter, mut out: std.io.StdoutWriter, examples: [Verdict], correct: u64)
     needs { std.sys.Stdio }
     fails { std.sys.IoError }
@@ -403,7 +414,8 @@ priv fn Reporter.fixtures_text(reporter: Reporter, mut out: std.io.StdoutWriter,
     out.write_str("${reporter.paint.styled("$correct/${examples.len()} examples judged correctly", tone)}\n")?
 }
 
-/// Reports how each rule's examples were judged.
+/// Writes the report of how each rule's examples were judged. Every format
+/// other than JSON gets the text report.
 pub fn Reporter.fixtures(reporter: Reporter, mut out: std.io.StdoutWriter, examples: [Verdict], usage: Usage)
     needs { std.sys.Stdio }
     fails { std.sys.IoError }

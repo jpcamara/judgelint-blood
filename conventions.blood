@@ -1,5 +1,5 @@
-/// The CONVENTIONS.md that `judgelint init` writes: a spec to start from,
-/// with examples of each kind.
+/// The CONVENTIONS.md that `judgelint init` writes. It's a starter spec with a
+/// Bad and a Good example under each bullet.
 namespace judgelint
 
 pub const CONVENTIONS: str = r#"---

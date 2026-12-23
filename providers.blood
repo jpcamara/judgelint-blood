@@ -1,24 +1,26 @@
-/// Presets for the services and servers that answer System One questions.
-/// Any key can be overridden in .judgelint.yml, and a provider not listed
-/// works by setting api_base (and model, path, protocol, auth as needed).
+/// Presets for the services and local servers that answer System One
+/// questions. .judgelint.yml can override any key. A provider that isn't
+/// listed here works when the config sets api_base, plus model, path, protocol
+/// and auth as needed.
 ///
 /// auth is bearer, basic (user "token", for Databricks), none, or
 /// header:<name> (Microsoft Foundry's api-key). A preset with no api_key_env
-/// sends no credentials unless you set one.
+/// sends no credentials unless the config sets one.
 ///
-/// `$${VAR}` in api_base or path reads the environment; {model} in path is
-/// the model id. batch_size is the provider's most questions per request.
-/// Prices are USD per million input tokens, by model (OpenRouter reports
-/// each request's cost instead). needs says what a preset can't fill in.
+/// `$${VAR}` in api_base or path reads the environment, and {model} in path
+/// is replaced by the model id. batch_size is the most questions the provider
+/// accepts in one request. Prices are in USD per million input tokens and are
+/// listed by model. OpenRouter has no prices here because it reports each
+/// request's cost. needs describes the settings a preset can't supply.
 namespace judgelint
 
-/// What a model costs, per million input tokens.
+/// A model's price in USD per million input tokens.
 pub struct Price {
     model: str
     usd: f64
 }
 
-/// One provider's settings.
+/// The default settings for one provider.
 pub struct Preset {
     name: str
     api_base: Option<str> = .None
@@ -148,7 +150,7 @@ pub fn presets() -> Vec<Preset> {
     ]
 }
 
-/// The preset named `name`.
+/// The preset named `name`, or `.None` for an unknown provider.
 pub fn Preset.get(name: str) -> Option<Preset> {
     for preset in move presets() {
         if preset.name == name { return .Some(preset) }
@@ -156,7 +158,8 @@ pub fn Preset.get(name: str) -> Option<Preset> {
     .None
 }
 
-/// What `model` costs with this preset, when the preset says.
+/// The preset's price for `model`, or `.None` when the preset doesn't list
+/// the model.
 pub fn Preset.price_of(preset: Preset, model: str) -> Option<f64> {
     for price in preset.prices {
         if price.model == model { return .Some(price.usd) }

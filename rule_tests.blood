@@ -1,4 +1,4 @@
-/// Tests for rules read from frontmatter.
+/// Tests for building rules from frontmatter.
 namespace judgelint
 
 test "reads frontmatter and uses the body for the message" {
@@ -18,7 +18,7 @@ test "reads frontmatter and uses the body for the message" {
     assert !rule.applies_to("lib/foo.rb")
 }
 
-test "bare yes and no from yaml still mean answers" {
+test "an unquoted fail_when: no is read as the answer no" {
     let rules = test_spec(".judgelint/rules/validates.md", "---\nquestion: Does this validate input first?\nfail_when: no\n---\n")?
     let rule = rules[0]
     assert !rule.fail_when_yes
@@ -27,14 +27,14 @@ test "bare yes and no from yaml still mean answers" {
     assert rule.scope == .File
 }
 
-test "rejects unknown keys and missing questions" {
+test "rejects an unknown key and a missing question" {
     let unknown = try parse_spec(".judgelint/rules/bad.md", "---\nquestion: Q?\nyes: something\n---\n", 0.7, true)
     assert unknown is .Err(.Yaml { bad: .UnknownKey { key: "yes", .. } })
     let missing = try parse_spec(".judgelint/rules/bad.md", "---\npaths: [x]\n---\n", 0.7, true)
     assert missing is .Err(bad) && bad.message().contains("needs a question")
 }
 
-test "rejects bad thresholds and answers that aren't yes or no" {
+test "rejects a bad threshold and a fail_when that isn't yes or no" {
     for threshold in ["high", "1.5", "0"] {
         let content = "---\nquestion: Does this code smell?\nthreshold: $threshold\n---\n"
         let rules = try parse_spec(".judgelint/rules/smell.md", content, 0.7, true)
@@ -42,11 +42,11 @@ test "rejects bad thresholds and answers that aren't yes or no" {
     }
     let wrong = try test_spec(".judgelint/rules/a.md", "---\nquestion: Is it?\nfail_when: maybe\n---\n")
     assert wrong is .Err(bad) && bad.message() == ".judgelint/rules/a.md: fail_when is yes or no, not \"maybe\""
-    // A spec's bullets aren't questions, so what it says of them is never read.
+    // A spec's bullets aren't questions, so a spec's fail_when isn't checked.
     assert test_spec("CONVENTIONS.md", "---\nfail_when: maybe\n---\n- **Keep it short.**\n")?.len() == 1
 }
 
-test "an empty file is one range to a rule about the whole file" {
+test "an empty file gets one range from a file rule and none from a window rule" {
     let ranges: Vec<Lines> = []
     test_rule("window", "")?.push_ranges(mut ranges, 0, 40)
     assert ranges.is_empty()

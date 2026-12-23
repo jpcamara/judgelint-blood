@@ -1,57 +1,60 @@
-/// The project judgelint runs in: its directory, the files git lists there,
-/// and the one way a file is read to be sent to a model.
+/// The project directory, git's list of the files in it, and the single code
+/// path that reads a file before it is sent to a model.
 namespace judgelint
 
-/// The most of a file that's sent.
+/// Files larger than this many bytes are not sent.
 pub const MAX_FILE_BYTES: u64 = 4 << 20
 
-/// The most of a config file that's read.
+/// Config files larger than this many bytes are rejected.
 priv const MAX_CONFIG_BYTES: u64 = 1 << 20
 
-/// How far into a file a NUL byte marks it binary.
+/// A NUL byte within this many bytes of the start marks a file as binary.
 priv const BINARY_PREFIX: u64 = 8000
 
-/// Formats that are never code. Checking a change, a binary file in one is
-/// left out; any other binary file can't be judged, since a NUL byte would
-/// otherwise hide code.
+/// Extensions of formats that are never code. When a change is checked, a
+/// binary file with one of these extensions is left out. A binary file with any
+/// other extension is reported as a file that can't be judged, because a NUL
+/// byte could otherwise be used to hide code from the check.
 priv const BINARY_FORMATS: [str; 46] = [
     "png", "jpg", "jpeg", "gif", "webp", "ico", "bmp", "tif", "tiff", "avif", "heic", "psd", "woff", "woff2", "ttf",
     "otf", "eot", "zip", "gz", "tgz", "bz2", "xz", "zst", "7z", "rar", "jar", "pdf", "mp3", "mp4", "m4a", "wav", "ogg",
     "webm", "mov", "avi", "flac", "wasm", "so", "dylib", "dll", "exe", "o", "a", "class", "pyc", "sqlite",
 ]
 
-/// Which files a project holds: the working tree's, or only those git
-/// tracks, read as committed, as a pull request is.
+/// Which files the project covers. `WorkingTree` reads files from disk.
+/// `Tracked` covers only the files git tracks and reads them as committed,
+/// which is how a pull request is checked.
 @derive(Copy, Eq)
 pub enum Project.Holds {
     WorkingTree
     Tracked
 }
 
-/// A file or directory in the project, by its path from the root.
+/// A file or directory in the project, with its path relative to the root.
 pub struct Entry {
     path: str
     is_dir: bool
 }
 
-/// Why a file isn't sent.
+/// The reason a file isn't sent.
 pub enum Unsendable {
     TooLarge
     Binary
-    /// In a git repository, a file git doesn't list.
+    /// The project is a git repository and git doesn't list the file.
     Ignored
-    /// Outside the project, or not a regular file.
+    /// The path is outside the project, is missing, or isn't a regular file.
+    /// `why` is the message for the user.
     Excluded { why: str }
 }
 
-/// What reading a file to send gave: its text, in the caller's buffer, or
-/// why there's none.
+/// The result of reading a file to send. `Text` means the text is in the
+/// caller's buffer.
 pub enum Contents {
     Text
     Unsendable { reason: Unsendable }
 }
 
-/// What kept the project from being opened or read.
+/// An error from opening the project or reading a file in it.
 pub enum Project.Error {
     NotOpened { root: str, cause: std.sys.IoKind }
     Git { bad: Git.Error }
@@ -65,7 +68,7 @@ pub enum Project.Error {
     NoConfig { path: str, cause: std.sys.IoKind }
 }
 
-/// What the user is told.
+/// The message shown to the user.
 pub fn Project.Error.message(error: Project.Error) -> str {
     match error {
         .NotOpened { root, cause } => "Couldn't open $root: ${cause.message()}",
@@ -81,7 +84,7 @@ pub fn Project.Error.message(error: Project.Error) -> str {
     }
 }
 
-/// Why `path` can't be sent.
+/// The message that explains why `path` can't be sent.
 pub fn Unsendable.why(reason: Unsendable, path: str) -> str {
     match reason {
         .TooLarge => "$path is over ${MAX_FILE_BYTES >> 20} MB",
@@ -91,56 +94,60 @@ pub fn Unsendable.why(reason: Unsendable, path: str) -> str {
     }
 }
 
-/// Whether `path` is named like a format that's never code.
+/// Whether `path` has the extension of a format that is never code.
 pub fn is_binary_format(path: str) -> bool {
     let extension = std.path.extension_view(path) ?? return false
     BINARY_FORMATS.any { format => extension.eq_ignore_ascii_case(format) }
 }
 
-/// The commit a pull request's files are read from, and the files the
-/// working tree has changed since, which are read as committed.
+/// The commit that a pull request's files are read from, and the files that
+/// differ from that commit in the working tree. The files in `changed` are read
+/// from the commit.
 priv struct Committed {
     priv commit: Commit
     priv changed: std.Set<str>
 }
 
-/// A project: a directory, open, and what git says is in it.
+/// An open project directory and git's list of the files in it.
 pub linear struct Project {
-    /// The directory, resolved, which every file sent must be inside.
+    /// The resolved path of the directory. Every file that is sent must be
+    /// inside it.
     root: str
     git: Git
     priv dir: std.os.DirFd
-    /// In a git repository, the files git lists, sorted.
+    /// The sorted list of files git reports, or none outside a git repository.
     priv listed: Option<Vec<str>>
     priv committed: Option<Committed>
-    /// What's outside hidden directories, listed once and shared by the
-    /// patterns that look there, until it's released.
+    /// Every file and directory in the project, apart from hidden ones and
+    /// their contents. The first pattern that needs the listing builds it,
+    /// later patterns reuse it, and `clear_tree` frees it.
     priv tree: std.sync.Mutex<Option<Vec<Entry>>>
 }
 
-/// Where a path leads.
+/// The result of opening a path.
 priv linear enum Opened {
     File { fd: std.os.Fd, inside: str }
     Outside
-    /// Nothing, or a link to nothing.
+    /// The path doesn't exist, or is a link whose target doesn't exist.
     Missing
 }
 
-/// What a descriptor held.
+/// The result of reading from a file descriptor.
 @derive(Copy)
 priv enum Loaded {
     Bytes
     TooLarge
-    /// A pipe, a device, a directory: anything but a regular file.
+    /// A pipe, a device, a directory or anything else that isn't a regular
+    /// file.
     NotRegular
 }
 
-/// The kind of trouble an error number names.
+/// Converts an error number to an `IoKind`.
 priv fn io_kind_of(errno: std.os.Errno) -> std.sys.IoKind {
     std.sys.io_of(errno.code, "").kind
 }
 
-/// The files the working tree has changed since HEAD.
+/// The files that differ between the working tree and HEAD.
 priv fn changed_since_head(git: Git) -> std.Set<str> needs { std.sys.Process } fails { Git.Error } {
     let names = git.output(["diff", "--name-only", "-z", "--no-renames", "--relative", "HEAD"])?
     let changed: std.Set<str> = std.Set.new()
@@ -150,7 +157,7 @@ priv fn changed_since_head(git: Git) -> std.Set<str> needs { std.sys.Process } f
     changed
 }
 
-/// Opens the project in the directory `git` runs in.
+/// Opens the project in the directory that `git` runs in.
 pub fn Project.open(move git: Git, holds: Project.Holds) -> Project
     needs { std.sys.Fs, std.sys.Process, std.os.Libc }
     fails { Project.Error }
@@ -177,49 +184,54 @@ pub fn Project.close(move project: Project) needs { std.os.Libc } {
     let _ = std.sync.Mutex.into_inner(move tree)
 }
 
-/// What `path` names, following links, or none when it names nothing.
+/// The kind of file at `path`, or none if nothing is there. `flags` decides
+/// whether a link is followed.
 priv fn Project.kind_of(project: Project, path: str, flags: i32) -> Option<std.sys.FileKind> needs { std.os.Libc } {
     let found = try project.dir.fstatat(if path.is_empty() { "." } else { path }, flags)
     if found is .Ok(st) { .Some(std.sys.stat_meta(st).kind) } else { .None }
 }
 
-/// Whether `path`, relative to the project or absolute, leads to a file.
+/// Whether `path` is a file, after following links. `path` may be relative to
+/// the project or absolute.
 pub fn Project.is_file(project: Project, path: str) -> bool needs { std.os.Libc } {
     project.kind_of(path, 0) == .Some(.File)
 }
 
-/// Whether `path` leads to a directory.
+/// Whether `path` is a directory, after following links.
 pub fn Project.is_directory(project: Project, path: str) -> bool needs { std.os.Libc } {
     project.kind_of(path, 0) == .Some(.Dir)
 }
 
-/// Whether `path` is a directory, not a link to one.
+/// Whether `path` is a directory itself. A link to a directory doesn't count.
 pub fn Project.is_real_directory(project: Project, path: str) -> bool needs { std.os.Libc } {
     project.kind_of(path, std.os.AT_SYMLINK_NOFOLLOW) == .Some(.Dir)
 }
 
-/// A path relative to the project, or an absolute one, on disk.
+/// The path on disk for `path`, which may be relative to the project or
+/// absolute.
 priv fn Project.at(project: Project, path: str) -> str {
     if path.starts_with("/") { path.clone() } else { "${project.root}/$path" }
 }
 
-/// Lets go of the listing once the files are found.
+/// Frees the tree listing once the files have been found.
 pub fn Project.clear_tree(project: Project) {
     project.tree.with { mut tree => tree = .None }
 }
 
-/// A walk of a directory: what to pass over, how deep to go, and what's found.
+/// The settings for walking a directory, and the entries found so far.
 priv struct TreeWalk {
     priv skip_hidden: bool
     priv max_depth: Option<u64>
     priv follow_links: bool
     priv found: Vec<Entry> = []
-    /// The directories above the one being listed, to tell a link that loops.
+    /// The directories above the directory being listed, used to detect a link
+    /// that loops back to one of them.
     priv above: Vec<std.sys.FileId> = []
 }
 
-/// Where a link leads when it leads to a file or a directory that isn't one
-/// of the directories above it.
+/// The stat of a link's target. Returns none if the target is missing, or if
+/// links are being followed and the target is one of the directories above the
+/// link.
 priv fn TreeWalk.followed(walk: TreeWalk, on_disk: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
     let met = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(on_disk))
     let st = if met is .Ok(st) { st } else { return .None }
@@ -227,11 +239,12 @@ priv fn TreeWalk.followed(walk: TreeWalk, on_disk: str) -> Option<std.sys.Stat> 
     .Some(st)
 }
 
-/// Lists `on_disk` and what's under it, as paths that start with `prefix`.
-/// Files and directories are found, following a link to see which it leads
-/// to. Broken links, sockets and the like are neither.
+/// Lists `on_disk` and everything under it, and records each entry with a path
+/// that starts with `prefix`. Only files and directories are recorded, and a
+/// link counts as whichever of the two its target is. Broken links, sockets and
+/// other kinds of file are skipped.
 priv fn TreeWalk.list(mut walk: TreeWalk, on_disk: str, prefix: str, depth: u64) needs { std.sys.Fs } {
-    // A directory that can't be listed has nothing to check.
+    // A directory that can't be listed contributes no files.
     let entries = std.sys.Fs.list(on_disk) catch { std.sys.IoError { .. } => return }
     for entry in entries {
         if walk.skip_hidden && entry.name.starts_with(".") { continue }
@@ -245,7 +258,8 @@ priv fn TreeWalk.list(mut walk: TreeWalk, on_disk: str, prefix: str, depth: u64)
     }
 }
 
-/// Lists the directory `on_disk`, remembering it while links are followed.
+/// Lists the directory `on_disk`. When links are followed, the directory is
+/// recorded in `above` for the duration of the listing.
 priv fn TreeWalk.enter(mut walk: TreeWalk, on_disk: str, prefix: str, depth: u64) needs { std.sys.Fs } {
     if !walk.follow_links { return walk.list(on_disk, prefix, depth) }
     let met = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(on_disk))
@@ -255,14 +269,15 @@ priv fn TreeWalk.enter(mut walk: TreeWalk, on_disk: str, prefix: str, depth: u64
     if id is .Some(_) { walk.above.truncate(walk.above.len() - 1) }
 }
 
-/// Everything under `on_disk`, as paths relative to it that start with `prefix`.
+/// Everything under `on_disk`. Each path is `prefix` followed by the path
+/// relative to `on_disk`.
 priv fn walk_tree(on_disk: str, prefix: str, move walk: TreeWalk) -> Vec<Entry> needs { std.sys.Fs } {
     walk.enter(on_disk, prefix, 1)
     walk.found
 }
 
-/// Whether `base` is a directory the tree listing covers: relative, plain,
-/// and not reached through a link.
+/// Whether the tree listing covers `base`. The path must be relative, have no
+/// `.` or `..` parts, exist, and have no symbolic link in it.
 priv fn Project.is_in_tree(project: Project, base: str) -> bool needs { std.os.Libc } {
     if base.starts_with("/") { return false }
     let end = 0
@@ -280,12 +295,14 @@ priv fn Project.is_in_tree(project: Project, base: str) -> bool needs { std.os.L
     true
 }
 
-/// Whether a part of a pattern has no wildcard, so names one thing.
+/// Whether a part of a pattern has no wildcard characters and so matches a
+/// single name.
 priv fn is_literal_part(part: str) -> bool {
     part.skip_bytes(0) { b => b != '*' && b != '?' && b != '[' && b != '{' && b != '\\' } == part.len()
 }
 
-/// The entries of the tree listing under `base` that `pattern` matches.
+/// The entries in the tree listing under `base` that match `pattern`. Builds
+/// the listing on first use.
 priv fn Project.find_in_tree(project: Project, base: str, pattern: str) -> Vec<Entry> needs { std.sys.Fs } {
     let prefix = if base.is_empty() { "" } else { "$base/" }
     project.tree.with { mut tree =>
@@ -302,7 +319,7 @@ priv fn Project.find_in_tree(project: Project, base: str, pattern: str) -> Vec<E
     }
 }
 
-/// The files and directories a pattern matches, sorted.
+/// The files and directories that a pattern matches, sorted by path.
 pub fn Project.find(project: Project, pattern: str) -> Vec<Entry> needs { std.sys.Fs, std.os.Libc } fails { BadPattern } {
     let parts = pattern.split("/")
     let literal = parts.find_index { part => !is_literal_part(part) } ?? parts.len()
@@ -318,7 +335,7 @@ pub fn Project.find(project: Project, pattern: str) -> Vec<Entry> needs { std.sy
     let found = if !is_hidden(pattern) && project.is_in_tree(base) {
         project.find_in_tree(base, pattern)
     } else {
-        // `base/.` walks through a link at the base.
+        // The trailing `/.` makes the walk follow a link when `base` is one.
         let on_disk = if base.is_empty() { project.root.clone() } else { project.at("$base/.") }
         let recursive = rest.contains("**")
         let depth: Option<u64> = if recursive { .None } else { .Some(parts.len() - literal) }
@@ -331,7 +348,7 @@ pub fn Project.find(project: Project, pattern: str) -> Vec<Entry> needs { std.sy
     found
 }
 
-/// The files the patterns match, sorted.
+/// The files that the patterns match, sorted and without duplicates.
 pub fn Project.expand(project: Project, patterns: [str]) -> Vec<str> needs { std.sys.Fs, std.os.Libc } fails { BadPattern } {
     let files: Vec<str> = []
     for pattern in patterns {
@@ -344,7 +361,7 @@ pub fn Project.expand(project: Project, patterns: [str]) -> Vec<str> needs { std
     files
 }
 
-/// The directories a pattern matches, sorted.
+/// The directories that a pattern matches, sorted.
 pub fn Project.directories(project: Project, pattern: str) -> Vec<str> needs { std.sys.Fs, std.os.Libc } fails { BadPattern } {
     let directories: Vec<str> = []
     for entry in move project.find(pattern)? {
@@ -353,16 +370,18 @@ pub fn Project.directories(project: Project, pattern: str) -> Vec<str> needs { s
     directories
 }
 
-/// The files to check: in a git repository, those it lists that the
-/// patterns match; elsewhere, every file the patterns match. A listed path
-/// may no longer lead to a file: whoever reads it finds out.
+/// The files to check. In a git repository these are the files git lists that
+/// match the patterns. Elsewhere they are every file on disk that matches. A
+/// path git lists may have been deleted or replaced since, which is discovered
+/// when the file is read.
 pub fn Project.files(project: Project, patterns: Patterns) -> Vec<str> needs { std.sys.Fs, std.os.Libc } fails { BadPattern } {
     if project.listed is .Some(listed) { return [path.clone() for path in listed if patterns.is_match(path)] }
     project.expand(patterns.to_raw())?
 }
 
-/// Files named on the command line, with directories expanded. A file
-/// git lists under a directory is left out when it no longer leads to one.
+/// The files named on the command line, in order and without duplicates. A
+/// directory is replaced by the files to check under it, leaving out any path
+/// git lists that is no longer a file.
 pub fn Project.expand_arguments(project: Project, arguments: [str]) -> Vec<str> needs { std.sys.Fs, std.os.Libc } fails { BadPattern } {
     let out: Vec<str> = []
     let seen: std.Set<str> = std.Set.new()
@@ -381,15 +400,16 @@ pub fn Project.expand_arguments(project: Project, arguments: [str]) -> Vec<str> 
     out
 }
 
-/// How a file to send is opened: without waiting on one that isn't a
-/// regular file, and without following a link.
+/// The flags for opening a file to send. `O_NONBLOCK` stops the open from
+/// blocking on a FIFO or device, and the no-follow flag refuses a symbolic
+/// link.
 priv fn file_flags() -> i32 {
     std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC | std.os.o_nofollow()
 }
 
-/// Opens the directory `relative` names in the project, part by part,
-/// refusing a link at any step, so where it leads can't change between a
-/// check and the open.
+/// Opens the directory `relative` in the project one part at a time and refuses
+/// a symbolic link at each step. This way the directory can't be swapped for a
+/// link between a check and the open.
 pub fn Project.open_dir(project: Project, relative: str) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
     let current = project.dir.open_dir_at_nofollow(".")?
     for part in std.text.split_views(relative, "/") {
@@ -404,13 +424,14 @@ pub fn Project.open_dir(project: Project, relative: str) -> std.os.DirFd needs {
     current
 }
 
-/// Where the name of the file starts in `path`.
+/// The index in `path` where the file name starts.
 priv fn name_start(path: str) -> u64 {
     let slash: Option<u64> = try path.rfind("/")
     if slash is .Some(at) { at + 1 } else { 0 }
 }
 
-/// Opens a file in the project, with no part of its path a link.
+/// Opens a file in the project and refuses a symbolic link in any part of its
+/// path.
 priv fn Project.open_without_links(project: Project, relative: str) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
     let name_at = name_start(relative)
     let dir = project.open_dir(relative[..name_at])?
@@ -418,14 +439,14 @@ priv fn Project.open_without_links(project: Project, relative: str) -> std.os.Fd
     dir.open_at_bytes(relative[name_at..], file_flags(), 0)?
 }
 
-/// Whether a relative path stays inside the directory it starts in: not
-/// absolute, and with no `..` or leading `.`.
+/// Whether a path is certain to stay inside the directory it starts from. It
+/// must not be absolute, contain `..`, be `.`, or start with `./`.
 priv fn is_contained(relative: str) -> bool {
     if relative.starts_with("/") || relative == "." || relative.starts_with("./") { return false }
     !std.text.split_views(relative, "/").any { part => part == ".." }
 }
 
-/// Opens a file to send, with its path relative to the project.
+/// Opens a file to send and returns it with its path relative to the project.
 priv fn Project.open_inside(project: Project, path: str) -> Opened needs { std.sys.Fs, std.os.Libc } fails { Project.Error } {
     let relative = path.strip_prefix("./") ?? path.clone()
     if is_contained(relative) {
@@ -440,15 +461,16 @@ priv fn Project.open_inside(project: Project, path: str) -> Opened needs { std.s
             },
         }
     }
-    // A link, or a path that leaves and may come back: where it leads,
-    // opened without links so it can't lead anywhere else by then.
+    // The path has a link in it, contains `..`, or is absolute. Resolve it,
+    // then open the resolved path without following links, so the file that is
+    // opened is the file that was checked.
     let real = std.sys.Fs.resolve(project.at(path)) catch {
         cause => {
             if cause.kind == .NotFound || cause.kind == .NotDir { return .Missing }
             fail .Unread { path: path.clone(), cause: cause.kind }
         },
     }
-    // What isn't there resolves all the same.
+    // `resolve` can succeed for a path that doesn't exist.
     if project.kind_of(real, 0) is .None { return .Missing }
     if real != project.root && !real.starts_with("${project.root}/") { return .Outside }
     let inside = if real == project.root { "" } else { real[project.root.len() + 1..].clone() }
@@ -456,13 +478,15 @@ priv fn Project.open_inside(project: Project, path: str) -> Opened needs { std.s
     .File { fd, inside }
 }
 
-/// Reads a regular file's bytes, up to `limit`, into `into`.
+/// Reads a regular file into `into`. Reports a file over `limit` bytes as too
+/// large.
 priv fn load_into(fd: std.os.Fd, limit: u64, mut into: std.bytes.Bytes) -> Loaded needs { std.os.Libc } fails { std.os.Errno } {
     let st = std.sys.stat_meta(fd.fstat()?)
     if st.kind != .File { return .NotRegular }
     if st.len > limit { return .TooLarge }
     into.clear()
-    // One byte more than the file is said to hold, so one read finds its end.
+    // Ask for one byte more than the reported size, so that a single read
+    // reaches the end of the file.
     let want = st.len + 1
     loop {
         let got = into.read_from_fd_upto(fd, want)?
@@ -472,8 +496,8 @@ priv fn load_into(fd: std.os.Fd, limit: u64, mut into: std.bytes.Bytes) -> Loade
     }
 }
 
-/// Whether `bytes` are text. Text that isn't UTF-8 is made so, with a
-/// stand-in for what isn't.
+/// Decides whether `bytes` are text or binary. Text that isn't valid UTF-8 is
+/// converted, with U+FFFD in place of the invalid bytes.
 priv fn text_or_binary(mut bytes: std.bytes.Bytes) -> Contents {
     let head = std.num.min(bytes.len(), BINARY_PREFIX)
     if std.bytes.find_byte(bytes, 0, head, 0) < head { return .Unsendable { reason: .Binary } }
@@ -485,9 +509,10 @@ priv fn text_or_binary(mut bytes: std.bytes.Bytes) -> Contents {
     .Text
 }
 
-/// A file the working tree changed since the pull request's commit, as
-/// committed: what judgelint judges is the pull request, not what a step
-/// before it wrote over it. None for any other file.
+/// Reads the committed version of a file that the working tree has changed
+/// since the pull request's commit. judgelint checks the pull request, and an
+/// earlier step may have overwritten the file on disk. Returns none for a file
+/// that hasn't changed, and when no pull request is being checked.
 priv fn Project.read_committed_into(project: Project, path: str, inside: str, mut into: std.bytes.Bytes) -> Option<Contents>
     needs { std.sys.Process }
     fails { Project.Error }
@@ -503,7 +528,7 @@ priv fn Project.read_committed_into(project: Project, path: str, inside: str, mu
     .Some(text_or_binary(mut into))
 }
 
-/// Reads an open file that `inside` names in the project.
+/// Reads the open file `fd`, whose path in the project is `inside`.
 priv fn Project.read_opened_into(project: Project, path: str, inside: str, fd: std.os.Fd, mut into: std.bytes.Bytes) -> Contents
     needs { std.sys.Process, std.os.Libc }
     fails { Project.Error }
@@ -522,11 +547,11 @@ priv fn Project.read_opened_into(project: Project, path: str, inside: str, fd: s
     }
 }
 
-/// Reads a file to send to a model into `into`. Every file a model sees
-/// comes through here: a regular file inside the project, not reached
-/// through a link that leaves it, and, in a git repository, one git lists.
-/// Anything else is unsendable, with why; a file that can't be read is an
-/// error.
+/// Reads a file into `into` so it can be sent to a model. Every file a model
+/// sees is read through this function. The file must be a regular file inside
+/// the project, any link in its path must resolve inside the project, and in a
+/// git repository git must list it. Any other file is returned as `Unsendable`
+/// with the reason. A file that can't be read is an error.
 pub fn Project.read_into(project: Project, path: str, mut into: std.bytes.Bytes) -> Contents
     needs { std.sys.Fs, std.sys.Process, std.os.Libc }
     fails { Project.Error }
@@ -543,9 +568,9 @@ pub fn Project.read_into(project: Project, path: str, mut into: std.bytes.Bytes)
     }
 }
 
-/// Reads a file to send by its name in `dir`, the directory of `path` held
-/// open by `Project.open_dir`. Whatever keeps the name from opening sends
-/// the path the long way round, which says what it is.
+/// Reads a file to send by opening its name in `dir`, which must be the
+/// directory of `path` as opened by `Project.open_dir`. If the open fails for
+/// any reason, the file is read with `read_into`, which works out why.
 pub fn Project.read_from_into(project: Project, dir: std.os.DirFd, path: str, mut into: std.bytes.Bytes) -> Contents
     needs { std.sys.Fs, std.sys.Process, std.os.Libc }
     fails { Project.Error }
@@ -561,15 +586,15 @@ pub fn Project.read_from_into(project: Project, dir: std.os.DirFd, path: str, mu
     }
 }
 
-/// A directory held open by `Project.open_dir`, and the path it was opened
-/// by, with the `/` that ends it.
+/// A directory opened by `Project.open_dir`, and the path it was opened with,
+/// including the trailing `/`.
 pub struct Held {
     name: str
     dir: view std.os.DirFd
 }
 
-/// Reads into `into` the text of a file that must be sendable. A file in
-/// `held` is opened by its name there.
+/// Reads the text of a file into `into` and fails if the file can't be sent. A
+/// file in the `held` directory is opened by name from that directory.
 pub fn Project.read_text_into(project: Project, path: str, held: Option<Held>, mut into: std.bytes.Bytes)
     needs { std.sys.Fs, std.sys.Process, std.os.Libc }
     fails { Project.Error }
@@ -582,7 +607,7 @@ pub fn Project.read_text_into(project: Project, path: str, held: Option<Held>, m
     if contents is .Unsendable { reason } { fail .NotSendable { why: reason.why(path) } }
 }
 
-/// The text of a file that must be sendable.
+/// The text of a file. Fails if the file can't be sent.
 pub fn Project.read_text(project: Project, path: str) -> str
     needs { std.sys.Fs, std.sys.Process, std.os.Libc }
     fails { Project.Error }
@@ -592,7 +617,8 @@ pub fn Project.read_text(project: Project, path: str) -> str
     text.into_str_lossy()
 }
 
-/// A config file's text: it must be a regular file, and small.
+/// The text of a config file. Fails unless it is a regular file of at most
+/// `MAX_CONFIG_BYTES`.
 priv fn config_text(path: str, fd: std.os.Fd) -> str needs { std.os.Libc } fails { Project.Error } {
     let bytes = std.bytes.Bytes.new()
     let loaded = load_into(fd, MAX_CONFIG_BYTES, mut bytes) catch {
@@ -605,8 +631,9 @@ priv fn config_text(path: str, fd: std.os.Fd) -> str needs { std.os.Libc } fails
     }
 }
 
-/// The project's config file, or none when there's none: like a file to
-/// send, it must be a regular file inside the project, and small.
+/// The text of the project's config file, or none if the file doesn't exist. As
+/// with a file to send, it must be a regular file inside the project. It must
+/// also be no larger than `MAX_CONFIG_BYTES`.
 pub fn Project.read_config(project: Project, path: str) -> Option<str> needs { std.sys.Fs, std.os.Libc } fails { Project.Error } {
     if project.kind_of(path, std.os.AT_SYMLINK_NOFOLLOW) is .None { return .None }
     match move project.open_inside(path)? {
@@ -619,8 +646,9 @@ pub fn Project.read_config(project: Project, path: str) -> Option<str> needs { s
     }
 }
 
-/// A config named on the command line, wherever it is: whoever runs
-/// judgelint chose it. It must still be a regular file, and small.
+/// The text of a config file named on the command line. It may be anywhere on
+/// disk, because the person running judgelint chose it. It must still be a
+/// regular file of at most `MAX_CONFIG_BYTES`.
 pub fn read_named_config(path: str) -> str needs { std.sys.Fs, std.os.Libc } fails { Project.Error } {
     let fd = std.sys.Fs.open(path, .Read) catch { cause => fail .NoConfig { path: path.clone(), cause: cause.kind } }
     defer std.sys.Fs.close_quiet(move fd)

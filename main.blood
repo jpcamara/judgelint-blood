@@ -2,7 +2,7 @@
 /// rule is a question that a decision model answers with a probability.
 namespace judgelint
 
-/// What every command takes.
+/// The options that every command accepts.
 @derive(cli.Command)
 priv struct Options {
     @cli.Command(short: "f", last_wins: true, default: "text", value_name: "FORMAT")
@@ -51,16 +51,18 @@ priv struct Cli {
     priv command: Command,
 }
 
-/// Runs the command the arguments name.
+/// Runs `command` and returns its exit status.
 priv fn Session.dispatch(mut session: Session, move command: Command) -> u8
     needs { http.HostLookup, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.os.Libc }
     fails { CommandError }
 {
     match move command {
         .Check { base, pr, paths } => {
-            // `check` names the default command; a file called that is ./check.
+            // A first path of `check` is the name of the default command. A
+            // file with that name can be given as ./check.
             let named = !paths.is_empty() && paths[0] == "check"
-            // The two can't be given together: the arguments are refused first.
+            // `--pr` and `--base` conflict, and the argument parser has already
+            // rejected a command line with both.
             let extent: Extent = if pr { .PullRequest } else if base is .Some(reference) { .Since { reference } } else { .Whole }
             session.check(Limits { paths: if named { paths[1..].to_vec() } else { paths }, extent })?
         },
@@ -71,7 +73,8 @@ priv fn Session.dispatch(mut session: Session, move command: Command) -> u8
     }
 }
 
-/// Tells the user why the run failed, and what it cost before it did.
+/// Prints the reason the run failed and the cost of the requests made before
+/// the failure. Returns exit status 2.
 priv fn Session.report(session: Session, error: CommandError) -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("${session.err_paint.styled("judgelint:", .BoldRed)} ${clean(error.message())}")
     // Requests that succeeded before the failure are still billed.
@@ -79,9 +82,9 @@ priv fn Session.report(session: Session, error: CommandError) -> u8 needs { std.
     2
 }
 
-/// Runs judgelint with `args`, the command line after the program's name,
-/// and returns its exit status: 0 clean, 1 violations or missed examples,
-/// 2 a usage or config error.
+/// Runs judgelint with `args`, the command line after the program's name.
+/// Returns the exit status: 0 for a clean run, 1 for violations or missed
+/// examples, 2 for a usage or config error.
 pub fn run(args: [std.bytes.Bytes]) -> u8
     needs { http.HostLookup, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.os.Libc }
 {
@@ -110,7 +113,7 @@ pub fn run(args: [std.bytes.Bytes]) -> u8
             session.dispatch(move command)?
         }
     }
-    // What's been reported is written out before a failure is.
+    // Flush the report written so far before printing a failure.
     let written = try session.out.flush()
     match status {
         .Ok(code) => if written is .Err(cause) { session.report(.Output { cause }) } else { code },
@@ -118,14 +121,16 @@ pub fn run(args: [std.bytes.Bytes]) -> u8
     }
 }
 
-/// How long a host's addresses are kept before it's looked up again, in
-/// nanoseconds: a run asks for them once a request.
+/// How long a host's addresses are cached before the host is looked up again,
+/// in nanoseconds. Without the cache a run would look the host up once per
+/// request.
 priv const HOST_TTL: u64 = 60_000_000_000
 
-/// Runs judgelint on the machine it's started on.
+/// Runs judgelint against the host system and returns its exit status.
 pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
-        // A reader that stops reading is a write that fails, not a signal.
+        // Ignore SIGPIPE so that writing to a closed pipe returns an error and
+        // doesn't kill the process.
         std.sys.Process.ignore_sigpipe()
         let status = try { provide { http.DnsLookup, http.HostLookup.Cached(HOST_TTL) } { run(std.os.args_bytes().view_of()) } }
         match status {

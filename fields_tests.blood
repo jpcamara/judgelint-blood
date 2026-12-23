@@ -1,7 +1,8 @@
-/// Tests of reading YAML mappings: what a plain scalar is, and what is refused.
+/// Tests for reading YAML mappings. They cover how unquoted scalars are typed
+/// and which documents are refused.
 namespace judgelint
 
-test "a plain scalar reads as null, a boolean, a number or text" {
+test "an unquoted scalar is typed as null, a boolean, a number or text" {
     assert Plain.parse("") == .Null && Plain.parse("~") == .Null && Plain.parse("NULL") == .Null
     assert Plain.parse("nULL") == .Text
     assert Plain.parse("yes") == .Flag { on: true } && Plain.parse("oN") == .Flag { on: true }
@@ -17,13 +18,13 @@ test "a plain scalar reads as null, a boolean, a number or text" {
     assert Plain.parse("-.inf") == .Number { value: std.f64.NEG_INFINITY }
 }
 
-test "what only looks like a number is text" {
+test "a malformed number is text" {
     for text in ["1__0", "1_", "_1", "0x", "0xG", "0b2", "0o8", "1_000.5", "1e", "1.2.3", "12:30:00", "inf", "nan", "+", ".", "--1"] {
         assert Plain.parse(text) == .Text
     }
 }
 
-test "a tag of its own or a key written twice is refused" {
+test "a custom tag or a duplicate key is refused" {
     let tagged = try Fields.parse("severity: !ruby/sym warning\n", "a.md")
     assert tagged is .Err(bad) && bad.message() == "a.md: unsupported tag `!ruby/sym`"
     let core = Fields.parse("severity: !!str warning\n", "a.md")?
@@ -32,12 +33,12 @@ test "a tag of its own or a key written twice is refused" {
     assert twice is .Err(bad) && bad.message() == "c.yml: duplicate mapping key: provider"
 }
 
-test "an alias stands for what it names" {
+test "an alias reads as the value of its anchor" {
     let fields = Fields.parse("first: &globs [\"a/*\", b]\nsecond: *globs\n", "a.md")?
     assert fields.list(fields.root, "second")? == .Some(["a/*", "b"])
 }
 
-test "typed reads refuse a number where text goes, and text where a number goes" {
+test "typed reads refuse a number for text and a quoted number for a number" {
     let fields = Fields.parse("model: 5\nname: \"5\"\nprice: \"0.5\"\nsize: 0x10\nhalf: 1.5\npaths: [a, yes]\n", "c.yml")?
     assert (try fields.typed_text(fields.root, "model")) is .Err(bad) && bad.message() == "c.yml: model must be text"
     assert fields.text(fields.root, "model")? == .Some("5")
@@ -49,7 +50,7 @@ test "typed reads refuse a number where text goes, and text where a number goes"
     assert (try fields.list(fields.root, "paths")) is .Err(bad) && bad.message() == "c.yml: paths must be text, or a list of texts"
 }
 
-test "a value goes out as the JSON the Rust version sent" {
+test "a value is encoded as the same JSON the Rust version sent" {
     let fields = Fields.parse("options: {on: yes, n: 1_000, low: -0x10, f: 1e3, big: 1e16, s: \"5\", none: ~, list: [1.5, a]}\n", "c.yml")?
     let out = std.bytes.Bytes.new()
     if fields.value(fields.root, "options") is .Some(node) { fields.push_json(mut out, node) }

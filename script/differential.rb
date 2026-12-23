@@ -1,20 +1,20 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
 
-# Runs the Rust and the Blood judgelint on the same projects, against a mock
-# model on localhost, and compares what each prints, how it exits, what it
-# sends and what it leaves in the cache.
+# Runs the Rust and Blood judgelint binaries on the same projects, against a
+# mock model on localhost. It compares what each binary prints, its exit
+# status, the requests it sends and the cache file it writes.
 #
 # usage: script/differential.rb RUST_BINARY BLOOD_BINARY [NAME_PATTERN]
 #
-# Each case builds a project in a new directory and runs one binary there;
-# the directory is then rebuilt for the other. A case passes when stdout,
-# stderr, the exit status, the requests (as a set: their order is a matter
-# of timing) and the cache file's records are the same. Cases marked
-# `wording:` compare stderr only up to the text named there, where the two
-# word a failure differently by design (see the README). A case with
-# `stall:` also fails when the Blood binary makes any other request wait
-# for the one the mock holds back.
+# Each case builds a project in a new directory and runs one binary there.
+# The directory is then rebuilt for the other binary. A case passes when
+# stdout, stderr, the exit status, the requests and the cache file's records
+# all match. Requests are compared as a set, because their order depends on
+# timing. A case with `wording:` compares stderr only up to the given text,
+# for failures that the two versions deliberately word differently (see the
+# README). A case with `stall:` also fails if the Blood binary delays any
+# other request until the mock has answered the stalled request.
 
 require "socket"
 require "tmpdir"
@@ -32,12 +32,13 @@ GIT_ENV = {
 }.freeze
 %w[GITHUB_BASE_REF GITHUB_EVENT_NAME GITHUB_EVENT_PATH GITHUB_REF GITHUB_SHA NO_COLOR FORCE_COLOR].each { |name| ENV.delete(name) }
 
-# A decision-model endpoint that answers both protocols. A question about a
-# state that mentions SMELL is answered yes with 0.9, one that mentions
-# REFUSE is refused, and the rest get 0.1. `responses` (each [status, body,
-# headers]) answer requests in order instead; the last repeats. `stall`
-# holds back the one request about a state that mentions STALL: `:slow`
-# answers it after SLOW seconds, `:again` asks for it again after a second.
+# A decision-model endpoint that answers both protocols. When a request's
+# state mentions REFUSE, every question is refused. Otherwise the answer is
+# yes with probability 0.9 when the state mentions SMELL, and 0.1 when it
+# doesn't. With `responses` (each [status, body, headers]), the mock sends
+# those in order instead and repeats the last one. `stall` delays the first
+# request that mentions STALL. `:slow` answers it after SLOW seconds.
+# `:again` answers it with a 429 that asks for a retry after one second.
 class Mock
   SLOW = 2.0
 
@@ -63,8 +64,10 @@ class Mock
     end
   end
 
-  # How many requests arrived only after the stalled one was let go: after
-  # its answer was written, or after it came back to be answered.
+  # The number of other requests that arrived only after the stalled request
+  # was released. With `:slow` that is when its answer was written. With
+  # `:again` it is when its retry arrived. Every other request counts if the
+  # stalled request wasn't released.
   def held_up
     @lock.synchronize do
       stalled, others = @requests.partition { |r| r[:body].include?("STALL") }
@@ -128,7 +131,8 @@ class Mock
     { "model" => "#{payload['model']}-mock", "usage" => usage, "answers" => keyed }
   end
 
-  # "breaks" gets the yes; for a "where" question, the second option does.
+  # "breaks" gets the yes probability. For a "where" question, the second
+  # option gets 1.0.
   def spread(options, yes)
     return { "breaks" => yes, "follows" => 1.0 - yes, "not_applicable" => 0.0 } if options.include?("breaks")
 
@@ -156,8 +160,9 @@ def commit(message = "start")
   git("commit", "-q", "--allow-empty", "-m", message)
 end
 
-# The .judgelint.yml: Jev on TypeSafe at the mock, with `model`'s settings on
-# top, or the `models` given; `config` adds top-level settings.
+# Writes .judgelint.yml. By default it has one model, Jev on TypeSafe with
+# its api_base set to the mock. `model` overrides that entry's settings,
+# `models` replaces the list, and `config` adds top-level settings.
 def config(model: {}, models: nil, **config)
   entry = { "provider" => "typesafe", "api_base" => MOCK.base, "api_key_env" => "JUDGELINT_TEST_KEY" }.merge(model)
   write(".judgelint.yml", JSON.generate({ "models" => models || [entry] }.merge(config.transform_keys(&:to_s))))
@@ -202,8 +207,8 @@ def smelly
   write("lib/ignored.rb", "SMELL\n")
 end
 
-# A project with a rule file, a spec with examples, a directory rule, a
-# context file, a judgehint, a long file and files that can't be sent.
+# Builds a project with a rule file, a spec with examples, a directory rule,
+# a context file, a judgehint, a long file, and files that can't be sent.
 def full(**settings)
   config(**settings)
   rule("smell", extra: "context: [\"docs/style.md\"]")
@@ -238,13 +243,20 @@ end
 Case = Struct.new(:name, :build, :args, :env, :cache, :wording, :responses, :steps, :racing, :stall, :takes, keyword_init: true)
 CASES = []
 
-# Adds a case: `args` run in the project `build` makes. `cache: true` keeps
-# the cache; `wording:` is where a stderr that differs by design is cut;
-# `racing: true` compares how many requests went out, not which;
-# `stall:` has the mock hold one request back, and counts the others it held up;
-# `takes:` is how many seconds each binary's run must take, where the time
-# is the only sign of how often a request that never arrives was tried;
-# `steps` are more runs in the same project, each [args, block to run first].
+# Adds a case that runs `args` in the project that `build` creates.
+#
+#   cache: true   runs with the cache. Other cases run with --no-cache.
+#   wording:      the text after which stderr is no longer compared, for a
+#                 failure the two versions word differently. With an empty
+#                 string, only whether stderr is empty is compared.
+#   racing: true  compares the number of requests sent, not their contents.
+#   stall:        makes the mock stall one request, and counts the requests
+#                 that were delayed behind it.
+#   takes:        the range of seconds each binary's run must take. It is
+#                 used where the duration is the only evidence of how many
+#                 times a failed connection was retried.
+#   steps:        more runs in the same project, each written as
+#                 [args, block to run first].
 def add(name, args, build, env: {}, cache: false, wording: nil, responses: nil, steps: [], racing: false, stall: nil,
         takes: nil)
   CASES << Case.new(name: name, build: build, args: args, env: env, cache: cache, wording: wording,
@@ -275,23 +287,23 @@ add("check a directory", ["check", "app/pay"], FULL)
 add("check ./ paths", ["./app/ship/", "app/pay/good.rb", "-f", "json"], FULL)
 add("check a file twice", ["app/pay/bad.rb", "app/pay/bad.rb"], FULL)
 add("check an ignored file", ["lib/other.rb"], FULL)
-add("check the last format", ["-f", "json", "-f", "text"], SMELLY)
+add("check with -f given twice", ["-f", "json", "-f", "text"], SMELLY)
 add("options after the command", ["rules", "-f", "json", "-y"], FULL)
 add("rules", ["rules"], FULL)
 add("rules in git", ["rules"], FULL_GIT)
 add("providers", ["providers"], -> {})
 add("init", ["init"], -> {})
-add("init twice", ["init"], -> { write("CONVENTIONS.md", "mine\n") })
-add("init then test", ["test"], -> { config }, steps: [[["test", "-f", "json"], nil]], env: {})
+add("init when CONVENTIONS.md exists", ["init"], -> { write("CONVENTIONS.md", "mine\n") })
+add("test in a project with no rules", ["test"], -> { config }, steps: [[["test", "-f", "json"], nil]], env: {})
 add("version", ["--version"], -> {})
 add("short version", ["-v"], -> {})
 add("test", ["test"], -> { full; examples })
 add("test json", ["test", "--format", "json"], -> { full; examples })
 add("test one rule", ["test", "smell"], -> { full; examples })
 add("test a spec's rule", ["test", "CONVENTIONS/no-silent-rescues"], -> { full; examples })
-add("test unknown rules", ["test", "nope", "smell", "missing"], -> { full; examples })
+add("test with unknown rule names", ["test", "nope", "smell", "missing"], -> { full; examples })
 add("test without examples", ["test"], SMELLY)
-add("test one kind", ["test"], -> { smelly; write(".judgelint/rules/smell/fail/bad.rb", "SMELL\n") })
+add("test with only a failing example", ["test"], -> { smelly; write(".judgelint/rules/smell/fail/bad.rb", "SMELL\n") })
 add("test decisions", ["test"], -> { full(model: { "protocol" => "decisions" }); examples })
 
 # Rules and specs.
@@ -302,17 +314,17 @@ add("a README with paths is a spec", [], lambda {
   write("src/a.rb", "SMELL\n")
   write("src/b.rb", "ok\n")
 })
-add("a spec in a directory governs it", ["-f", "json"], lambda {
+add("a spec in a directory applies to that directory", ["-f", "json"], lambda {
   config
   write("billing/CONVENTIONS.md", "- Amounts are integers of cents.\n")
   write("billing/charge.rb", "SMELL\n")
   write("billing/test/charge_test.rb", "SMELL\n")
   write("other/x.rb", "SMELL\n")
 })
-add("rules collide", ["rules"], -> { smelly; rule("Smell") })
+add("rule ids that collide", ["rules"], -> { smelly; rule("Smell") })
 add("no rules", [], -> { config; write("app/a.rb", "x\n") })
 add("a rule without a question", ["rules"], -> { config; write(".judgelint/rules/x.md", "---\npaths: [\"a\"]\n---\n") })
-add("a rule's threshold", ["rules"], -> { smelly; rule("loud", extra: "threshold: 2") })
+add("a rule with a bad threshold", ["rules"], -> { smelly; rule("loud", extra: "threshold: 2") })
 add("a bad pattern", ["rules"], -> { smelly; rule("odd", extra: "excludes: [\"a[\"]") }, wording: "Bad pattern a[")
 add("thresholds and warnings", ["-f", "json"], lambda {
   config(threshold: 0.95)
@@ -321,24 +333,24 @@ add("thresholds and warnings", ["-f", "json"], lambda {
   write("app/bad.rb", "SMELL\n")
   write("app/good.rb", "fine\n")
 })
-add("judgehints excuse", ["-f", "json"], lambda {
+add("a judgehint excuses a finding", ["-f", "json"], lambda {
   smelly
   write("app/excused.rb", "x = 1 # judgehint: SMELL is fine here\n")
   write("app/late.rb", "#{"ok\n" * 50}// judgehint: SMELL\n")
 })
-add("a window names its changed place", [], lambda {
+add("a finding in a window names the line", [], lambda {
   config
   write("CONVENTIONS.md", "---\npaths: [\"app/*.rb\"]\n---\n- **No smells.** None.\n")
   write("app/long.rb", (1..130).map { |i| i == 77 ? "SMELL\n" : "ok #{i}\n" }.join)
 })
-add("requests are packed", ["-f", "json"], lambda {
+add("questions are packed into requests up to batch_size", ["-f", "json"], lambda {
   config(model: { "batch_size" => 2 })
   rule("a")
   rule("b")
   rule("c")
   write("app/long.rb", "fine\n" * 200)
 })
-add("request token limits", ["-f", "json"], lambda {
+add("requests are split at the token limits", ["-f", "json"], lambda {
   config(model: { "max_request_tokens" => 150, "max_state_tokens" => 400 })
   rule("a")
   write("app/long.rb", "fine\n" * 100)
@@ -353,16 +365,16 @@ add("context files", ["-f", "json"], lambda {
   write("docs/b.md", "B \"quoted\"\n")
   write("app/x.rb", "SMELL\n")
 })
-add("a missing context file", [], -> { smelly; rule("ctx", extra: "context: [\"docs/a.md\"]"); write("docs/a.md", "a\0b") })
+add("a context file that can't be read", [], -> { smelly; rule("ctx", extra: "context: [\"docs/a.md\"]"); write("docs/a.md", "a\0b") })
 add("ignored paths", ["-f", "json"], -> { smelly; config(ignore: ["app/bad.rb", "lib/**"]) })
 add("a large file is skipped", [], -> { smelly; write("app/large.rb", "x" * (4 * 1024 * 1024 + 1)) })
-add("a link out of the project", [], lambda {
+add("a symlink that points outside the project", [], lambda {
   smelly
   write("../outside-#{Process.pid}.rb", "SMELL\n")
   File.symlink("../outside-#{Process.pid}.rb", "app/link.rb")
 })
-add("a link inside the project", ["-f", "json"], -> { smelly; File.symlink("bad.rb", "app/link.rb") })
-add("a directory of binaries", ["-f", "json"], lambda {
+add("a symlink to a file inside the project", ["-f", "json"], -> { smelly; File.symlink("bad.rb", "app/link.rb") })
+add("a directory rule with binary files in its directories", ["-f", "json"], lambda {
   config
   write(".judgelint/rules/cohesive.md", "---\nquestion: Hang together?\nscope: directory\npaths: [\"app/*\"]\n---\n")
   write("app/a/x.rb", "SMELL\n")
@@ -371,7 +383,7 @@ add("a directory of binaries", ["-f", "json"], lambda {
   write("app/b/data.rb", "a\0b")
 })
 
-# Changes.
+# Changed files, with --base and --pr.
 CHANGED = lambda {
   full
   write("app/ship/gone.rb", "SMELL\n")
@@ -395,7 +407,7 @@ end
 add("base with paths", ["--base", "main", "app/pay"], CHANGED)
 add("check --base after the command", ["check", "app/ship", "--base", "main"], CHANGED)
 add("base that isn't a ref", ["--base", "nope"], CHANGED)
-add("base with an odd ref", ["--base", "-x"], CHANGED, wording: "")
+add("base with -x as its value", ["--base", "-x"], CHANGED, wording: "")
 add("base with a ref git would read as an option", ["--base=-x"], CHANGED)
 add("base and pr", ["--base", "main", "--pr"], CHANGED, wording: "")
 add("pr without a base branch", ["--pr"], CHANGED)
@@ -408,21 +420,21 @@ add("pr uses the base branch's config", ["--pr"], lambda {
 }, env: { "JUDGELINT_BASE_BRANCH" => "main" })
 add("nothing changed", ["--base", "main"], -> { full; commit })
 
-# Errors before anything is sent.
+# Errors reported before any request is sent.
 add("a missing file", ["missing.rb", "app/bad.rb", "gone.rb"], SMELLY)
 add("an unknown option", ["--frobnicate"], SMELLY, wording: "")
 add("a config outside the project", ["-c", "../elsewhere.yml"], -> { smelly; FileUtils.cp(".judgelint.yml", "../elsewhere.yml") })
-add("a config outside the project that isn't there", ["-c", "../elsewhere.yml"], SMELLY,
+add("a missing config outside the project", ["-c", "../elsewhere.yml"], SMELLY,
     wording: "No config file at ../elsewhere.yml: No such file or directory")
-add("a config that isn't there", ["-c", "nope.yml"], SMELLY, wording: "judgelint: ")
-add("another config", ["-c", "other.yml", "-f", "json"], lambda {
+add("a missing config", ["-c", "nope.yml"], SMELLY, wording: "judgelint: ")
+add("a config with another name", ["-c", "other.yml", "-f", "json"], lambda {
   smelly
   FileUtils.mv(".judgelint.yml", "other.yml")
 })
 add("an unknown provider", [], -> { smelly; config(model: { "provider" => "nope" }) })
 add("an unknown model setting", [], -> { smelly; config(model: { "bogus" => 1 }) }, wording: "judgelint: ")
 add("a model from the command line", ["-m", "nope:x"], SMELLY)
-add("a key that isn't set", [], -> { smelly; config(model: { "api_key_env" => "JUDGELINT_UNSET_KEY" }) })
+add("an API key variable that isn't set", [], -> { smelly; config(model: { "api_key_env" => "JUDGELINT_UNSET_KEY" }) })
 add("a plain http endpoint", [], -> { smelly; config(model: { "api_base" => "http://example.invalid" }) })
 add("a model without a price", [], lambda {
   smelly
@@ -436,7 +448,7 @@ add("over max_cost_usd", [], -> { smelly; config(max_cost_usd: 0.0000001) })
 add("over max_cost_usd, with --yes", ["-y"], -> { smelly; config(max_cost_usd: 0.0000001) })
 add("a bad threshold", [], -> { smelly; config(threshold: 3) })
 
-# Models and what they answer.
+# Models and their responses.
 add("two models", ["-f", "json"], lambda {
   full(models: [
          { "provider" => "typesafe", "api_base" => MOCK.base, "api_key_env" => "JUDGELINT_TEST_KEY" },
@@ -463,17 +475,18 @@ add("usage with a cost", [], SMELLY, responses: [[200, JSON.generate(
   "answers" => { "smell.1-1" => { "type" => "noul", "noul" => 0.2 } },
   "usage" => { "input_tokens" => 1234567, "cost" => 0.0000215 }
 )]])
-add("a wrapped answer", [], -> { config; rule("smell"); write("app/bad.rb", "SMELL\n") }, responses: [[200, JSON.generate(
+add("an answer wrapped in a result object", [], -> { config; rule("smell"); write("app/bad.rb", "SMELL\n") }, responses: [[200, JSON.generate(
   "result" => { "answers" => { "smell.1-1" => { "type" => "noul", "noul" => 0.97 } }, "usage" => { "input_tokens" => 7 } },
   "success" => true
 )]])
-# A connection that's refused fails at once. One that can't be made for
-# another reason is tried three more times, after 2, 4 and 8 seconds.
+# A refused connection fails immediately. Any other connection failure is
+# retried three times, after 2, 4 and 8 seconds.
 add("nothing listening", [], -> { smelly; config(model: { "api_base" => "http://127.0.0.1:1" }) },
     wording: "Couldn't reach typesafe:jev-latest at http://127.0.0.1:1/v1/systemone: ", takes: 0.0..1.5)
 add("no route to the model", [], -> { smelly; config(model: { "api_base" => "https://0.0.0.1:9" }) },
     wording: "Couldn't reach typesafe:jev-latest at https://0.0.0.1:9/v1/systemone: ", takes: 14.0..16.0)
-# Neither reads past four megabytes of an answer, nor asks for it again.
+# Both versions stop reading an answer at four megabytes and don't retry the
+# request.
 add("an answer too long to read", [], SMELLY, responses: [[200, "{\"answers\": \"#{'x' * (4 * 1024 * 1024)}\"}"]],
     wording: "Couldn't reach typesafe:jev-latest at ")
 
@@ -482,13 +495,13 @@ add("cold then warm", ["-f", "json"], FULL, cache: true, steps: [[["-f", "json"]
 add("warm after a file changes", [], FULL, cache: true,
     steps: [[[], -> { write("app/pay/good.rb", "class Good\n  SMELL\nend\n") }], [["--no-cache", "-f", "json"], nil]])
 add("warm test", ["test"], -> { full; examples }, cache: true, steps: [[["test", "-f", "json"], nil]])
-add("a cache that isn't one", [], -> { smelly; write(CACHE, "not a cache") }, cache: true)
-add("a cache that is a link", [], -> { smelly; write("elsewhere.bin", ""); FileUtils.mkdir_p(".judgelint"); File.symlink("../elsewhere.bin", CACHE) }, cache: true)
-add("a cache cut short", ["-f", "json"], -> { config; rule("smell"); write("app/bad.rb", "SMELL\n") }, cache: true,
+add("a cache file with the wrong contents", [], -> { smelly; write(CACHE, "not a cache") }, cache: true)
+add("a cache file that is a symlink", [], -> { smelly; write("elsewhere.bin", ""); FileUtils.mkdir_p(".judgelint"); File.symlink("../elsewhere.bin", CACHE) }, cache: true)
+add("a truncated cache file", ["-f", "json"], -> { config; rule("smell"); write("app/bad.rb", "SMELL\n") }, cache: true,
     steps: [[["-f", "json"], -> { File.truncate(CACHE, File.size(CACHE) - 5) }], [["-f", "json"], nil]])
 
-# More requests than go out at once: several windows, from several
-# directories, a few files of each smelling.
+# A project with more requests than are sent at one time. It has 150 files
+# in several directories and two rules, and one file in eleven has SMELL.
 MANY = lambda { |**settings|
   config(**settings)
   rule("smell")
@@ -497,23 +510,26 @@ MANY = lambda { |**settings|
 }
 add("many files", ["-f", "json"], -> { MANY.call })
 add("many files, decisions", ["-f", "json"], -> { MANY.call(model: { "protocol" => "decisions", "path" => "/v1/decisions" }) })
-add("many files, one request each rule", [], -> { MANY.call(model: { "batch_size" => 1 }) })
+add("many files, one question per request", [], -> { MANY.call(model: { "batch_size" => 1 }) })
 add("many files, cold then warm", ["-f", "json"], -> { MANY.call }, cache: true,
     steps: [[["-f", "json"], nil], [["-f", "json"], -> { write("app/d3/s0/f3.rb", "SMELL\n") }]])
-# The Rust version's threads race for the requests that go out before the
-# first failure stops the rest, so only how many there were is compared.
-add("many files, none answered", ["-f", "json"], -> { MANY.call }, responses: [[500, "{}"]], racing: true)
-# One request is held back. The others go on past it: a place is filled
-# when its request is answered, not when the slowest of a batch is.
+# In the Rust version, which requests are sent before the first failure
+# stops the run depends on a race between threads. Only the number of
+# requests is compared.
+add("many files, every request fails", ["-f", "json"], -> { MANY.call }, responses: [[500, "{}"]], racing: true)
+# The mock stalls one request, and the other requests must not be delayed
+# by it. A new request should start when any request is answered, without
+# waiting for the slowest request of a batch.
 STALLED = lambda {
   MANY.call
   write("app/d0/s0/f0.rb", "STALL\n")
 }
 add("many files, one answered slowly", ["-f", "json"], STALLED, stall: :slow)
-add("many files, one sent again after a wait", ["-f", "json"], STALLED, stall: :again)
+add("many files, one retried after a wait", ["-f", "json"], STALLED, stall: :again)
 
-# What YAML is taken and what is refused, in the config and in frontmatter.
-# The two word a refusal differently, so only that there is one is compared.
+# YAML that the config and frontmatter accept or refuse. The two versions
+# word a refusal differently, so stderr is compared only up to the prefix in
+# `wording:`.
 ONE_RULE = "---\nquestion: q?\npaths: [\"app/*.rb\"]\n%s\n---\n"
 CONFIGS = [
   "models:\n  - provider: typesafe\n    model: 5", "models:\n  - 5", "models:\n  - yes", "models:\n  - \"5\"",
@@ -590,7 +606,8 @@ def observe(binary, args, env, cache)
   { status: status.exitstatus, out: out, err: err, requests: requests, cache: records(CACHE), held_up: MOCK.held_up, took: took }
 end
 
-# Everything one binary does in a case's project.
+# Builds a case's project and runs one binary in it, once for the case and
+# once for each step. Returns what each run did.
 def run_case(binary, kase)
   Dir.mktmpdir("judgelint-diff") do |root|
     dir = File.join(root, "project")
@@ -622,8 +639,10 @@ def differences(kase, rust, blood)
     %i[status out requests cache].each do |part|
       found << [step, part, a[part], b[part]] unless a[part] == b[part] || (part == :requests && kase.racing)
     end
-    # The port must hold none up. Rust's threads take jobs a few at a time,
-    # so one or two can wait behind the stalled one there; that's reported.
+    # The Blood version must not delay any request behind the stalled
+    # request. Rust's threads take jobs a few at a time, so one or two
+    # requests can be delayed there. The Rust count is printed but doesn't
+    # fail the case.
     found << [step, :"requests held up by the stalled one", a[:held_up], b[:held_up]] if kase.stall && b[:held_up] > 0
     times = [a[:took], b[:took]].map { |t| t.round(2) }
     found << [step, :"seconds taken, outside #{kase.takes}", *times] if kase.takes && !times.all? { |t| kase.takes.cover?(t) }
@@ -662,7 +681,8 @@ CASES.each do |kase|
   end
 end
 
-# One cache file, both versions: each reads what the other wrote, and adds to it.
+# Checks that both versions can share one cache file. Each version reads the
+# answers the other wrote and appends its own.
 def shared_cache
   problems = []
   Dir.mktmpdir("judgelint-diff") do |root|
@@ -670,7 +690,8 @@ def shared_cache
       MOCK.reset
       full
       examples
-      # A refusal is never cached, so it would be asked again.
+      # A refusal isn't cached, so this file would be requested again on the
+      # warm run.
       FileUtils.rm("app/ship/refused.rb")
       [[RUST, BLOOD], [BLOOD, RUST]].each do |first, second|
         FileUtils.rm_f(CACHE)
@@ -680,7 +701,8 @@ def shared_cache
         strip = ->(out) { JSON.parse(out).except("usage") }
         problems << "#{second} reads #{first}'s answers differently" unless strip.(cold[:out]) == strip.(warm[:out])
         problems << "#{second} changed a cache it only read" unless cold[:cache] == warm[:cache]
-        # The second adds the examples' answers; the first then needs nothing.
+        # The second binary adds the answers for the examples. The first
+        # binary should then send no requests.
         added = observe(second, ["test", "-f", "json"], {}, true)
         again = observe(first, ["test", "-f", "json"], {}, true)
         problems << "#{first} asked #{again[:requests].size} requests after #{second} added to its cache" unless again[:requests].empty?

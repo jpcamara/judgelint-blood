@@ -1,18 +1,20 @@
-/// Requests and input tokens across a run, and what they cost. Decision
-/// models bill input only, so input tokens are the cost.
+/// Counts the requests and input tokens of a run and works out their cost.
+/// Decision models bill for input only, so the cost depends on input tokens
+/// alone.
 namespace judgelint
 
-/// What a run has asked of its models so far.
+/// The requests, tokens and cost of a run so far.
 @derive(Copy)
 pub struct Usage {
     requests: u64 = 0
     input_tokens: u64 = 0
     priv cost: f64 = 0.0
-    /// A request had neither a cost nor a price, so the run's cost is unknown.
+    /// True if some request had neither a reported cost nor a price, which
+    /// makes the run's cost unknown.
     priv unpriced: bool = false
 }
 
-/// 1234567 as "1,234,567".
+/// Formats a number with commas between thousands: 1234567 becomes "1,234,567".
 pub fn delimit(number: u64) -> str {
     let digits = "$number"
     let out = ""
@@ -23,7 +25,8 @@ pub fn delimit(number: u64) -> str {
     out
 }
 
-/// A number in the response's `usage`, when there is one.
+/// Returns the number called `name` in the response's `usage` object, or none
+/// if it's missing or not a number.
 priv fn usage_number(response: [u8], name: str) -> Option<f64> {
     let found: Option<Option<f64>> = try {
         let root = std.json.Cursor.new(response)
@@ -35,17 +38,19 @@ priv fn usage_number(response: [u8], name: str) -> Option<f64> {
     found?
 }
 
-/// What `tokens` input tokens cost at a price per million.
+/// Returns the cost of `tokens` input tokens at `price_per_million`.
 pub fn cost_of(tokens: u64, price_per_million: f64) -> f64 {
     tokens.to_f64() * price_per_million / 1_000_000.0
 }
 
-/// Counts an answered request. OpenRouter reports each request's cost; for
-/// the rest it's tokens times the model's price. A request with neither
-/// makes the run's cost unknown. `response` is JSON known to be an object.
+/// Counts an answered request. OpenRouter reports the cost of each request. For
+/// other providers the cost is the input tokens times the model's price. If a
+/// request has neither, the run's cost is unknown. `response` must be a JSON
+/// object.
 pub fn Usage.record(mut usage: Usage, response: [u8], price_per_million: Option<f64>) {
     let reported = usage_number(response, "input_tokens") ?? 0.0
-    // A count below zero, or that isn't a number, is none; one past what fits is the most that does.
+    // A token count that is negative or not a number counts as zero. A count
+    // too large for a u64 becomes `u64.MAX`.
     let tokens = if reported >= std.u64.MAX.to_f64() { std.u64.MAX } else if reported > 0.0 { reported.to_u64() } else { 0 }
     usage.requests += 1
     usage.input_tokens += tokens
@@ -58,7 +63,7 @@ pub fn Usage.record(mut usage: Usage, response: [u8], price_per_million: Option<
     }
 }
 
-/// Adds what another task counted.
+/// Adds the usage that another task counted.
 pub fn Usage.absorb(mut usage: Usage, other: Usage) {
     usage.requests += other.requests
     usage.input_tokens += other.input_tokens
@@ -66,12 +71,14 @@ pub fn Usage.absorb(mut usage: Usage, other: Usage) {
     usage.unpriced = usage.unpriced || other.unpriced
 }
 
-/// The run's cost, to a millionth of a dollar, when every request had one.
+/// Returns the run's cost rounded to a millionth of a dollar, or none if a
+/// request had no cost.
 pub fn Usage.cost_usd(usage: Usage) -> Option<f64> {
     if usage.unpriced { .None } else { .Some((usage.cost * 1e6).round() / 1e6) }
 }
 
-/// The run's requests, tokens and cost, for the last line of a run.
+/// Returns the summary of requests, tokens and cost that is printed as the last
+/// line of a run.
 pub fn Usage.line(usage: Usage) -> str {
     let cost = if usage.cost_usd() is .Some(usd) {
         "$$${std.text.fmt_f64_fixed_ties_even(usd, 4)}"

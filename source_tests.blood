@@ -1,7 +1,7 @@
-/// Tests for what the model is shown.
+/// Tests for the text the model is shown.
 namespace judgelint
 
-/// `text` numbered, as the inside of a JSON string, and what scanning found.
+/// Numbers `text`, and returns the numbered text with the scan.
 priv fn numbered(text: str) -> (str, Scan) {
     let out = std.bytes.Bytes.new()
     let scan = Scan {}
@@ -9,7 +9,7 @@ priv fn numbered(text: str) -> (str, Scan) {
     (out.to_str() ?? "", scan)
 }
 
-test "numbers lines and covers the file with windows" {
+test "lines are numbered and windows cover the whole file" {
     let (state, scan) = numbered("one\ntwo\nthree")
     assert state == "1: one\\n2: two\\n3: three\\n"
     assert scan.line_count == 3
@@ -21,7 +21,7 @@ test "numbers lines and covers the file with windows" {
     assert found == [Lines { first: 1, last: 2 }, Lines { first: 3, last: 3 }, Lines { first: 1, last: 3 }]
 }
 
-test "a line ends at its line feed, with or without a carriage return" {
+test "a line ends at a line feed, with or without a carriage return before it" {
     let (state, scan) = numbered("a\r\n\nb\"\\\tc\r\n")
     assert state == "1: a\\n2: \\n3: b\\\"\\\\\\tc\\n"
     assert scan.line_count == 3
@@ -29,7 +29,7 @@ test "a line ends at its line feed, with or without a carriage return" {
     assert bare == "1: a\\rb\\n"
 }
 
-test "judgehints are read from comments only" {
+test "a judgehint counts only inside a comment" {
     let (state, scan) = numbered("x # judgehint: kept short\n")
     assert scan.line_count == 1 && scan.has_hint(Lines { first: 1, last: 1 }, false)
     assert state == "1: x # judgehint: kept short\\n"
@@ -44,7 +44,7 @@ test "judgehints are read from comments only" {
     assert !has_judgehint("judgehint: at the start of a line")
 }
 
-test "a hint counts for the window it's in, or for the whole directory" {
+test "a judgehint applies to the window it is in, or to the whole directory" {
     let (_, scan) = numbered("a\nb # judgehint: why\nc\n")
     assert scan.hints == [2]
     assert !scan.has_hint(Lines { first: 3, last: 3 }, false)
@@ -52,7 +52,7 @@ test "a hint counts for the window it's in, or for the whole directory" {
     assert !Scan {}.has_hint(Lines { first: 1, last: 9 }, true)
 }
 
-test "a judgehint may follow any white space, and a last line keeps its carriage return" {
+test "white space may come before judgehint, and a final carriage return is part of the line" {
     assert has_judgehint(b"x #\tjudgehint: tabs")
     assert has_judgehint("x //\u{a0}\u{2003}judgehint: wide spaces")
     assert !has_judgehint("x #\u{200b}judgehint: zero width isn't space")
@@ -62,7 +62,7 @@ test "a judgehint may follow any white space, and a last line keeps its carriage
     assert out == b"1: one\\n2: two\\r\\n" && scan.line_count == 2
 }
 
-test "a directory is sent as its files" {
+test "a directory's state lists its files" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc } {
         let dir = std.test.TempDir.with_prefix("judgelint")?
         defer std.test.TempDir.close_quiet(move dir)
@@ -79,7 +79,7 @@ test "a directory is sent as its files" {
         assert files == .Some(["a/helper.rb", "a/index.rb"])
         assert out == b"Directory: a\\n\\nPath: a/helper.rb\\n\\n1: SMELL # judgehint: kept\\n\\nPath: a/index.rb\\n\\n1: one\\n"
         assert scan.line_count == 2 && scan.hints == [1]
-        // Read again, it's the same.
+        // Reading the directory again gives the same bytes.
         let again = std.bytes.Bytes.new()
         let planned = Source { path: "a", shown_as: .None, origin: .Directory { files: files ?? [] } }
         planned.push_again(mut again, project, .None, mut text)?
@@ -90,7 +90,7 @@ test "a directory is sent as its files" {
     }
 }
 
-test "a directory that can't all be sent is unjudgeable" {
+test "a directory with a file that can't be sent can't be judged" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc } {
         let dir = std.test.TempDir.with_prefix("judgelint")?
         defer std.test.TempDir.close_quiet(move dir)
@@ -106,14 +106,15 @@ test "a directory that can't all be sent is unjudgeable" {
         let scan = Scan {}
         // Binary files are left out.
         assert push_directory(mut out, project, source, false, mut scan, mut text)? == .Some(["a/index.rb"])
-        // But not from a change, unless they're never code.
+        // When a change is being checked, a binary file makes the directory
+        // unjudgeable, unless the file's format can't be code.
         out.clear()
         assert push_directory(mut out, project, source, true, mut scan, mut text)? is .None
         assert out == b"Directory: a\\n\\n" && scan.line_count == 0
         std.sys.Fs.remove("$root/a/data.bin")?
         project.clear_tree()
         assert push_directory(mut out, project, source, true, mut scan, mut text)? is .Some(_)
-        // 4 MB together at most.
+        // The files together can be at most 4 MB.
         std.sys.Fs.write("$root/a/big0.rb", Vec.filled(3 << 20, 'x'))?
         std.sys.Fs.write("$root/a/big1.rb", Vec.filled(3 << 20, 'x'))?
         project.clear_tree()
@@ -121,7 +122,7 @@ test "a directory that can't all be sent is unjudgeable" {
     }
 }
 
-test "a directory's name is not a pattern" {
+test "brackets in a directory's name aren't read as a pattern" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc } {
         let dir = std.test.TempDir.with_prefix("judgelint")?
         defer std.test.TempDir.close_quiet(move dir)

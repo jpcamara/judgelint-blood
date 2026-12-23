@@ -1,7 +1,7 @@
-/// Tests for what a run is counted as costing.
+/// Tests for counting a run's requests, tokens and cost.
 namespace judgelint
 
-test "thousands are set off with commas" {
+test "thousands are separated by commas" {
     assert delimit(0) == "0"
     assert delimit(999) == "999"
     assert delimit(1000) == "1,000"
@@ -16,7 +16,7 @@ test "usage records requests, tokens and cost" {
     assert usage.line() == "judgelint: 2 requests, 1,000,000 input tokens, $$0.0420"
 }
 
-test "prefers the cost a provider reports" {
+test "a cost reported by the provider is used before the model's price" {
     let usage = Usage {}
     usage.record("{\"usage\": {\"input_tokens\": 300, \"cost\": 0.0005}}", .Some(0.042))
     assert usage.cost_usd() == .Some(0.0005)
@@ -33,7 +33,7 @@ test "a request with neither a cost nor a price makes the cost unknown" {
     assert usage.line() == "judgelint: 3 requests, 0 input tokens, cost unknown (no price for a model)"
 }
 
-test "amounts are rounded the way the Rust version rounded them" {
+test "amounts are rounded half to even, as in the Rust version" {
     assert std.text.fmt_f64_fixed_ties_even(0.125, 2) == "0.12"
     assert std.text.fmt_f64_fixed_ties_even(2.5, 0) == "2"
     assert std.text.fmt_f64_fixed_ties_even(0.00205, 4) == "0.0021"

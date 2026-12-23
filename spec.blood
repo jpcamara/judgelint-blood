@@ -1,22 +1,22 @@
-/// Finds rules where a team already writes its conventions: a
-/// CONVENTIONS.md or *.judgelint.md, or a README whose frontmatter says which
-/// files it governs, with one convention per top-level bullet.
+/// Finds rules in the files where a team already writes its conventions. A
+/// spec is a CONVENTIONS.md, a *.judgelint.md, or a README whose frontmatter
+/// has paths: or question:. Each top-level bullet is one convention.
 ///
-/// A CONVENTIONS.md or *.judgelint.md needs no frontmatter. Without paths:,
-/// it governs the files under its own directory, except Markdown and
-/// lockfiles. A README is a spec only when it has paths:. Each bullet becomes
-/// a rule, with an id from its lead words. Indented `violation:` and
-/// `compliant:` lines under a bullet say what each looks like, and code
-/// blocks under a "Bad:" or "Good:" line are examples for `judgelint test`.
-/// Files in .judgelint/rules/ work the same way, and one there with a
-/// question: in its frontmatter is a single rule asked exactly that way.
+/// A CONVENTIONS.md or *.judgelint.md needs no frontmatter. Without paths:, it
+/// applies to the files under its directory, except Markdown and lockfiles.
+/// Each bullet becomes a rule whose id comes from the bullet's first words.
+/// Indented `violation:` and `compliant:` lines under a bullet describe code
+/// that breaks or follows the convention. Code blocks under a "Bad:" or
+/// "Good:" line are examples for `judgelint test`. Files in .judgelint/rules/
+/// are read the same way, except that a file with question: in its
+/// frontmatter is a single rule, and the model gets that question as written.
 namespace judgelint
 
 pub const SPEC_PATTERNS: [str; 3] = ["**/README.md", "**/CONVENTIONS.md", "**/*.judgelint.md"]
-/// What a spec without paths: leaves out of its directory.
+/// The files that a spec without paths: doesn't apply to.
 priv const UNJUDGED: [str; 4] = ["**/*.md", "**/*.lock", "**/package-lock.json", "**/pnpm-lock.yaml"]
 
-/// A file's frontmatter and what follows it, as places in the file's text.
+/// Byte offsets of a file's frontmatter and of the body after it.
 @derive(Copy)
 priv struct Split {
     yaml_start: u64
@@ -24,28 +24,29 @@ priv struct Split {
     body: u64
 }
 
-/// A byte that marks emphasis in Markdown.
+/// Whether `b` is a Markdown emphasis character.
 priv fn is_emphasis(b: u8) -> bool {
     b == '*' || b == '_'
 }
 
-/// A space or a tab.
+/// Whether `b` is a space or a tab.
 priv fn is_blank(b: u8) -> bool {
     b == ' ' || b == '\t'
 }
 
-/// A byte of the words a rule's id is made of.
+/// Whether `b` can appear in a word of a rule's id.
 priv fn is_slug_byte(b: u8) -> bool {
     std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b)
 }
 
-/// A byte of a word: a letter, a digit or `_`.
+/// Whether `b` is a letter, a digit or `_`.
 priv fn is_word_byte(b: u8) -> bool {
     std.text.is_ascii_alnum(b) || b == '_'
 }
 
-/// Where a line that is `---` and then only blanks ends, starting at `at`:
-/// past its line break, or at the end of the text.
+/// The offset just after a `---` line that starts at `at`. The line can have
+/// trailing spaces or tabs, and can end the text without a line break.
+/// Returns `.None` for any other line.
 priv fn fence_end(content: str, at: u64) -> Option<u64> {
     if !content.matches_at(at, "---") { return .None }
     let end = content.skip_bytes(at + 3, is_blank)
@@ -54,8 +55,8 @@ priv fn fence_end(content: str, at: u64) -> Option<u64> {
     if content.byte(end) == '\n' { .Some(end + 1) } else { .None }
 }
 
-/// Splits a file that opens with a `---` block. The block needs a line of
-/// its own, even an empty one.
+/// Finds the frontmatter of a file that starts with a `---` line. There must
+/// be at least one line, which can be empty, between the two `---` lines.
 priv fn split_frontmatter(content: str) -> Option<Split> {
     let start = fence_end(content, 0)?
     if start == content.len() && !content.ends_with("\n") { return .None }
@@ -78,14 +79,16 @@ pub struct Bullet {
     examples: Vec<InlineExample> = []
 }
 
-/// Which of a bullet's criteria a line adds to.
+/// One of a bullet's two criteria.
 @derive(Copy, Eq)
 priv enum Criterion {
     Violation
     Compliant
 }
 
-/// The text of a list item: after `-`, `*`, `+`, `1.` or `1)` and blanks.
+/// The text of a list item, after its `-`, `*`, `+`, `1.` or `1)` marker and
+/// the whitespace that follows. Returns `.None` when the line has no marker,
+/// or no whitespace and text after the marker.
 priv fn bullet_text(line: str) -> Option<str> {
     let digits = line.skip_bytes(0, std.text.is_ascii_digit)
     let marker = if digits > 0 && digits < line.len() && (line.byte(digits) == '.' || line.byte(digits) == ')') {
@@ -99,7 +102,7 @@ priv fn bullet_text(line: str) -> Option<str> {
     if text == marker || text == line.len() { .None } else { .Some(line[text..].clone()) }
 }
 
-/// A `violation:` or `compliant:` line, and what it says.
+/// Parses a `violation:` or `compliant:` line into the criterion and its text.
 priv fn criterion_of(text: str) -> Option<(Criterion, str)> {
     let colon = text.find(":") ?? return .None
     let name = std.text.ascii_lower_str(text[..colon].clone())
@@ -108,8 +111,9 @@ priv fn criterion_of(text: str) -> Option<(Criterion, str)> {
     if said == text.len() { .None } else { .Some((which, text[said..].clone())) }
 }
 
-/// What a "Bad:" or "Good:" line labels the code blocks after it as. The
-/// word may be emphasized, and the colon left off.
+/// Parses a "Bad:" or "Good:" label. The code blocks after "Bad:" are examples
+/// that should fail, and the blocks after "Good:" should pass. The word can
+/// be emphasized, and the colon is optional.
 priv fn label_of(text: str) -> Option<Expected> {
     let start = text.skip_bytes(0, is_emphasis)
     let word_end = text.skip_bytes(start, std.text.is_ascii_alpha)
@@ -120,27 +124,27 @@ priv fn label_of(text: str) -> Option<Expected> {
     if word == "bad" { .Some(.Fail) } else if word == "good" { .Some(.Pass) } else { .None }
 }
 
-/// An example being read from a code block.
+/// An example whose code block is still being read.
 priv struct OpenExample {
     code: str
     line: u64
     language: Option<str>
 }
 
-/// What reading a spec's body has found so far.
+/// The state of reading a spec's body line by line.
 priv struct BulletReader {
     found: Vec<Bullet> = []
     current: Option<Bullet> = .None
     criterion: Option<Criterion> = .None
     label: Option<Expected> = .None
     fenced: bool = false
-    /// How far the open code block is indented.
+    /// The indentation of the open code block's first fence.
     indent: u64 = 0
     example: Option<OpenExample> = .None
 }
 
-/// A line that opens or closes a code block. A block under a label, indented
-/// under its bullet, is an example.
+/// Handles a ``` line, which opens or closes a code block. An indented block
+/// that follows a "Bad:" or "Good:" label under a bullet is an example.
 priv fn BulletReader.fence(mut reader: BulletReader, line: str, number: u64) {
     if reader.fenced {
         let example = reader.example.take()
@@ -162,8 +166,9 @@ priv fn BulletReader.fence(mut reader: BulletReader, line: str, number: u64) {
     reader.fenced = !reader.fenced
 }
 
-/// An indented line under the current bullet: a criterion, a label, or more
-/// of the bullet's text.
+/// Handles an indented line under the current bullet. The line is a
+/// criterion, a "Bad:" or "Good:" label, or a continuation of the criterion
+/// or bullet text before it.
 priv fn BulletReader.continuation(mut reader: BulletReader, trimmed: str, mut bullet: Bullet) {
     let text = bullet_text(trimmed) ?? trimmed.clone()
     if criterion_of(text) is .Some((which, said)) {
@@ -176,7 +181,8 @@ priv fn BulletReader.continuation(mut reader: BulletReader, trimmed: str, mut bu
         reader.label = .Some(expected)
         reader.criterion = .None
     } else if reader.label.is_some() {
-        // Commentary on the examples isn't part of the rule.
+        // Text after a label describes the examples and isn't part of the
+        // rule.
     } else if reader.criterion is .Some(which) {
         match which {
             .Violation => bullet.violation = .Some("${bullet.violation.clone() ?? ""} $text"),
@@ -188,8 +194,8 @@ priv fn BulletReader.continuation(mut reader: BulletReader, trimmed: str, mut bu
     }
 }
 
-/// Reads one line of a spec: a fence, a line of an example, a bullet or
-/// more of one.
+/// Reads one line of a spec's body. The line is a fence, a line inside a code
+/// block, a new bullet, or a continuation of the current bullet.
 priv fn BulletReader.line(mut reader: BulletReader, line: str, number: u64) {
     let trimmed = line.trim()
     if line.trim_start_view().starts_with("```") {
@@ -207,7 +213,7 @@ priv fn BulletReader.line(mut reader: BulletReader, line: str, number: u64) {
         reader.criterion = .None
         reader.label = .None
     } else if trimmed.is_empty() {
-        // A blank line ends nothing.
+        // A blank line doesn't end the current bullet.
     } else if reader.current.take() is .Some(bullet) {
         if line.starts_with(" ") || line.starts_with("\t") {
             reader.continuation(trimmed, mut bullet)
@@ -218,11 +224,11 @@ priv fn BulletReader.line(mut reader: BulletReader, line: str, number: u64) {
     }
 }
 
-/// The top-level bullets of the body, outside code fences: the text with its
-/// continuation lines and nested bullets, any indented violation: or
-/// compliant: lines, and the code blocks under a "Bad:" or "Good:" line.
-/// `offset` is the number of lines before the body, so an example's line
-/// number is the spec file's.
+/// The top-level bullets of `body`, ignoring bullets inside code fences. Each
+/// bullet has its text, including continuation lines and nested bullets, its
+/// indented violation: and compliant: lines, and the code blocks under a
+/// "Bad:" or "Good:" line. `offset` is the number of lines before the body, so
+/// that an example's line number counts from the top of the spec file.
 pub fn bullets(body: str, offset: u64) -> Vec<Bullet> {
     let reader = BulletReader {}
     let number = offset
@@ -234,7 +240,8 @@ pub fn bullets(body: str, offset: u64) -> Vec<Bullet> {
     reader.found
 }
 
-/// The bullet with its markdown emphasis removed: what the model is asked about.
+/// The bullet's text without `**` and with runs of whitespace collapsed. This
+/// is the convention the model is asked about.
 pub fn unmarked(text: str) -> str {
     let out = ""
     for word in text.replace("**", "").split_whitespace() {
@@ -244,7 +251,8 @@ pub fn unmarked(text: str) -> str {
     out
 }
 
-/// The bold lead, or the first sentence: what judgelint prints for a finding.
+/// The message judgelint prints for a finding. It is the first sentence of the
+/// bullet's bold opening, or of the whole bullet when it doesn't open in bold.
 pub fn lead(text: str) -> str {
     let close: Option<u64> = if text.starts_with("**") { try text.find_from("**", 3) } else { .None }
     let sentence = if close is .Some(end) { text[2..end].clone() } else { unmarked(text) }
@@ -262,7 +270,9 @@ pub fn lead(text: str) -> str {
     "$said."
 }
 
-/// Up to six of the lead's words, for a rule's id.
+/// Up to six words from the start of the lead, lowercased and joined with
+/// hyphens, for a rule's id. Returns "rule" when the lead has no letters or
+/// digits.
 pub fn slug(text: str) -> str {
     let lowered = std.text.ascii_lower_str(lead(text))
     let words: Vec<str> = []
@@ -276,7 +286,8 @@ pub fn slug(text: str) -> str {
     if words.is_empty() { "rule" } else { std.text.join(words, "-") }
 }
 
-/// `id`, or `id` with the first number that makes it new among `taken`.
+/// Returns `id` if it isn't in `taken`. Otherwise appends -2, -3 and so on
+/// until the result is new. The result is added to `taken`.
 priv fn unique_id(id: str, mut taken: Vec<str>) -> str {
     let candidate = id.clone()
     let number: u64 = 1
@@ -288,7 +299,9 @@ priv fn unique_id(id: str, mut taken: Vec<str>) -> str {
     candidate
 }
 
-/// Spec names: a README's or CONVENTIONS.md's directory, or a file's stem.
+/// The name that prefixes a spec's rule ids. For a README.md or CONVENTIONS.md
+/// it is the directory, or "root" at the top of the project. For any other
+/// file it is the file name without .md and .judgelint.
 priv fn spec_name(path: str) -> str {
     let base = std.path.file_name(path) ?? path.clone()
     if base == "README.md" || base == "CONVENTIONS.md" {
@@ -299,7 +312,7 @@ priv fn spec_name(path: str) -> str {
     stem.strip_suffix(".judgelint") ?? stem
 }
 
-/// Whether `text` has one of `words` as a whole word, in any case.
+/// Whether `text` contains one of `words` as a whole word, ignoring case.
 priv fn has_word(text: str, words: [str]) -> bool {
     let lowered = std.text.ascii_lower_str(text)
     let at = 0
@@ -311,21 +324,25 @@ priv fn has_word(text: str, words: [str]) -> bool {
     }
 }
 
-/// Advice or a rule, as praxis reads a spec: "should" and "prefer" are advice, anything else is a rule.
+/// The severity implied by a bullet's wording, following the way praxis reads
+/// a spec. A bullet with "should", "prefer", "ideally" or "consider" is a
+/// warning, unless it also has "must", "never" or "always". Any other bullet
+/// is an error.
 pub fn severity_of(text: str) -> Severity {
     let advisory = has_word(text, ["should", "prefer", "ideally", "consider"])
     if advisory && !has_word(text, ["must", "never", "always"]) { .Warning } else { .Error }
 }
 
-/// Whether a README's frontmatter has paths: or a question:. It's read
-/// loosely first, so a README with other tools' keys (title:) isn't an error.
+/// Whether a README's frontmatter has paths: or question:. This first read
+/// accepts unknown keys, so a README with frontmatter for another tool, such
+/// as title:, isn't an error.
 priv fn is_spec(yaml: str, path: str) -> bool fails { Rule.Error } {
     let fields = Fields.parse(yaml, path) catch { bad => fail .Yaml { bad } }
     fields.value(fields.root, "paths").is_some() || fields.value(fields.root, "question").is_some()
 }
 
-/// The rule one bullet of a spec makes, with what the spec's frontmatter
-/// says of all of them.
+/// Builds the rule for one bullet. `shared` is the spec's frontmatter, which
+/// applies to every bullet.
 priv fn bullet_rule(
     move bullet: Bullet, shared: Frontmatter, path: str, id: str, default_threshold: f64, prose: str,
 ) -> Rule fails { Rule.Error } {
@@ -346,13 +363,14 @@ priv fn bullet_rule(
     Rule.new(move data, path, "", default_threshold, .Some(examples_dir), .Some(prose.clone()), std.mem.take(mut bullet.examples))?
 }
 
-/// The rules of a spec whose frontmatter is `data` and whose body starts at
-/// `body` in `content`: one for each bullet.
+/// The rules of a spec, one for each bullet. `data` is the spec's frontmatter
+/// and `body` is the offset in `content` where the body starts.
 priv fn spec_rules(
     move data: Frontmatter, path: str, content: str, body: u64, default_threshold: f64, rule_file: bool,
 ) -> Vec<Rule> fails { Rule.Error } {
     if data.paths.is_none() && !rule_file {
-        // It governs its own directory, except what isn't code.
+        // Without paths:, the spec applies to its directory, minus Markdown
+        // and lockfiles.
         let dir = std.path.parent(path) ?? ""
         data.paths = .Some([if dir.is_empty() { "**/*" } else { "$dir/**/*" }])
         let excludes = std.mem.take(mut data.excludes) ?? []
@@ -373,8 +391,9 @@ priv fn spec_rules(
     rules
 }
 
-/// The rules in a rule file, which must have frontmatter, or a spec, from
-/// its contents. A README without paths: in its frontmatter isn't a spec.
+/// Parses the contents of a rule file or a spec into rules. A rule file must
+/// have frontmatter. A README without paths: or question: in its frontmatter
+/// isn't a spec and has no rules.
 pub fn parse_spec(path: str, content: str, default_threshold: f64, rule_file: bool) -> Vec<Rule> fails { Rule.Error } {
     let named_spec = !rule_file && (std.path.file_name(path) ?? "README.md") != "README.md"
     let always = rule_file || named_spec
@@ -399,7 +418,9 @@ pub fn parse_spec(path: str, content: str, default_threshold: f64, rule_file: bo
     spec_rules(move data, path, content, body, default_threshold, rule_file)?
 }
 
-/// Every rule: the rule files in .judgelint/rules, then the specs.
+/// Finds every rule in the project. Rules from .judgelint/rules come first,
+/// then rules from specs. Fails when there are no rules, or when two rule
+/// ids give the same question key.
 pub fn discover(project: Project, default_threshold: f64, ignore: Patterns) -> std.arena.Arena<RuleId, Rule>
     needs { std.sys.Fs, std.sys.Process, std.os.Libc }
     fails { Rule.Error }

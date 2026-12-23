@@ -1,19 +1,21 @@
-/// One rule's outcome for one file.
+/// The outcome of one rule for one file or directory.
 namespace judgelint
 
-/// How a rule came out.
+/// The result of judging a rule.
 @derive(Copy, Eq)
 pub enum Status {
-    /// At or above the rule's threshold.
+    /// The probability is at or above the rule's threshold.
     Violation
-    /// Between the warning level and the threshold.
+    /// The probability is at or above the warning level and below the
+    /// threshold.
     Uncertain
     Pass
-    /// The file can't be sent: too large, or, in a change, binary or outside the project.
+    /// The file can't be sent. It is too large or, when a change is being
+    /// checked, binary or outside the project.
     Skipped
-    /// The model declined a question the verdict needed.
+    /// The model declined a question that the verdict needs.
     Refused
-    /// A violation or uncertain, but a judgehint excuses it.
+    /// Would be a violation or uncertain, but a judgehint excuses the code.
     Excused
 }
 
@@ -29,29 +31,30 @@ pub fn Status.name(status: Status) -> str {
     }
 }
 
-/// A rule's outcome for a file or directory.
-/// Where in its path a verdict points.
+/// The part of a path that a verdict points to.
 pub enum Verdict.Place {
-    /// The range of a file the verdict came from, and the line in it that
-    /// breaks the rule, when the model could say.
+    /// The range of the file that the verdict came from, and the line in the
+    /// range that breaks the rule when the models agreed on a line.
     Range { lines: Lines, line: Option<u64> }
     /// The file in a directory that breaks the rule.
     Member { file: str }
 }
 
+/// A rule's outcome for a file or directory.
 pub struct Verdict {
     rule: RuleId
     path: str
     status: Status
-    /// The probability the code breaks the rule.
+    /// The probability that the code breaks the rule.
     probability: Option<f64> = .None
-    /// Where in the path it points, when it points anywhere.
+    /// The part of the path the verdict points to.
     place: Option<Verdict.Place> = .None
-    /// The answer an example should have had.
+    /// For an example, the result the example should get.
     expected: Option<Expected> = .None
 }
 
-/// The verdict a probability of breaking the rule gives.
+/// Makes the verdict for a probability of breaking the rule, using the rule's
+/// threshold and `warn_at`.
 pub fn Verdict.classify(rule: Rule, id: RuleId, path: str, probability: f64, warn_at: f64) -> Verdict {
     let status: Status = if probability >= rule.threshold {
         .Violation
@@ -63,14 +66,15 @@ pub fn Verdict.classify(rule: Rule, id: RuleId, path: str, probability: f64, war
     Verdict { rule: id, path: path.clone(), status, probability: .Some(probability) }
 }
 
-/// Whether the verdict fails the run. A warning never does.
+/// Whether the verdict fails the run. A violation of a rule with warning
+/// severity doesn't.
 pub fn Verdict.is_failing(verdict: Verdict, rules: std.arena.Arena<RuleId, Rule>) -> bool {
     verdict.status == .Violation && rules[verdict.rule].is_error()
 }
 
-/// Whether an example was judged as it should be. A refused or skipped
-/// example is a miss either way: the rule didn't work on it. An excused one
-/// isn't a violation.
+/// Whether an example got the expected result. A refused or skipped example is
+/// always wrong, because the rule didn't work on it. An excused example counts
+/// as not a violation.
 pub fn Verdict.is_correct(verdict: Verdict) -> bool {
     if verdict.status == .Refused || verdict.status == .Skipped { return false }
     (verdict.status == .Violation) == (verdict.expected == .Some(.Fail))

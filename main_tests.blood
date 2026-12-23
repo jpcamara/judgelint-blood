@@ -1,5 +1,5 @@
-/// Tests for the program from its arguments to its exit status. No model
-/// answers and no process is started.
+/// Tests of the whole program, from its arguments to its exit status. No model
+/// is contacted and no process is started.
 namespace judgelint
 
 /// Runs judgelint with `args` and returns its exit status.
@@ -10,7 +10,7 @@ priv fn run_with(args: [str]) -> u8
     run(given)
 }
 
-test "the version is printed and nothing else is done" {
+test "--version prints the version and nothing else" {
     provide { std.sys.Fs.Empty, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Process.Test, std.os.Libc, std.tasks.PoolTasks } {
         provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, http.LiteralLookup, std.sys.TlsRoots.Empty } {
             assert run_with(["--version"]) == 0
@@ -20,7 +20,7 @@ test "the version is printed and nothing else is done" {
     }
 }
 
-test "providers lists each provider on a line" {
+test "providers prints one provider per line" {
     provide { std.sys.Fs.Empty, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Process.Test, std.os.Libc, std.tasks.PoolTasks } {
         provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, http.LiteralLookup, std.sys.TlsRoots.Empty } {
             assert run_with(["providers"]) == 0
@@ -32,7 +32,7 @@ test "providers lists each provider on a line" {
     }
 }
 
-test "init writes CONVENTIONS.md once and says what's next" {
+test "init writes CONVENTIONS.md once and prints the next step" {
     provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Process.Test, std.os.Libc, std.tasks.PoolTasks } {
         provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, http.LiteralLookup, std.sys.TlsRoots.Empty } {
             assert run_with(["init"]) == 0
@@ -46,7 +46,7 @@ test "init writes CONVENTIONS.md once and says what's next" {
     }
 }
 
-test "arguments that can't be read are status 2, with why on stderr" {
+test "invalid arguments exit with status 2 and an error on stderr" {
     provide { std.sys.Fs.Empty, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Process.Test, std.os.Libc, std.tasks.PoolTasks } {
         provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, http.LiteralLookup, std.sys.TlsRoots.Empty } {
             let refused: Vec<Vec<str>> = [["--format", "nope"], ["--base", "main", "--pr"], ["rules", "--pr"], ["--no-such-flag"]]

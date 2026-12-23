@@ -1,4 +1,4 @@
-/// Tests for the rules a spec's bullets make.
+/// Tests for turning a spec's bullets into rules.
 namespace judgelint
 
 priv const SERVICES: str = "---\npaths: [\"src/services/*.ts\"]\nexcludes: [\"src/services/legacy.ts\"]\n---\n# Service conventions\n\nEvery file here is one service.\n\n- **Domain failures are values, never exceptions.** A service returns\n  `{ ok: false, error }` for anything a caller could cause.\n- Services should prefer small inputs.\n  - Nested detail stays with its bullet.\n\n```ts\n- not a rule, it's in a code fence\n```\n\n1. **No I/O except through the injected Store**: no timers, no fetch.\n"
@@ -7,7 +7,7 @@ priv fn convention_of(rule: Rule) -> str {
     if rule.asks is .Convention { text } { text.clone() } else { "" }
 }
 
-test "a bullet gives its lead, its slug and its severity" {
+test "lead, slug and severity come from a bullet's text" {
     assert lead("**No silent rescues.** A rescue logs.") == "No silent rescues."
     assert slug("**Components don't fetch.** x") == "components-don-t-fetch"
     assert lead("Use a timeout: always") == "Use a timeout."
@@ -17,7 +17,7 @@ test "a bullet gives its lead, its slug and its severity" {
     assert unmarked("**Bold**  and\tspaced ") == "Bold and spaced"
 }
 
-test "a bullet keeps the examples under it" {
+test "bullets() collects the examples under a bullet with their line numbers" {
     let body = "- **No smells.**\n\n  Bad:\n\n  ```ruby\n  SMELL\n  ```\n\n  Good:\n\n  ```ruby\n  fine\n  ```\n"
     let found = bullets(body, 0)
     assert found.len() == 1
@@ -26,7 +26,7 @@ test "a bullet keeps the examples under it" {
     assert found[0].examples[0].expected == .Fail
 }
 
-test "each top-level bullet is a rule" {
+test "each top-level bullet becomes a rule" {
     let rules = test_spec("src/services/README.md", SERVICES)?
     assert rule_ids(rules) == [
         "src/services/domain-failures-are-values-never-exceptions",
@@ -44,14 +44,14 @@ test "each top-level bullet is a rule" {
     assert rules[2].message == "No I/O except through the injected Store."
 }
 
-test "severity follows the wording unless the spec sets it" {
+test "severity comes from the wording unless the frontmatter sets it" {
     let worded = test_spec("src/services/README.md", SERVICES)?
     assert [r.severity.name() for r in worded] == ["error", "warning", "error"]
     let set = test_spec("src/services/README.md", SERVICES.replace("excludes:", "severity: warning\nexcludes:"))?
     assert [r.severity.name() for r in set] == ["warning", "warning", "warning"]
 }
 
-test "a cohort by directory gives its rules the directory scope" {
+test "cohort sets the scope, which defaults to window" {
     let features = test_spec(
         "src/features/README.md",
         "---\npaths: [\"src/features/*\"]\ncohort: by_directory\ncontext: [\"src/types.ts\"]\n---\n- One capability per feature.\n",
@@ -66,13 +66,13 @@ test "a cohort by directory gives its rules the directory scope" {
     assert docs[0].scope == .Window
 }
 
-test "READMEs without paths are not specs" {
+test "a README without paths isn't a spec" {
     assert test_spec("README.md", "# A project\n\n- a bullet that isn't a rule\n")?.is_empty()
     assert test_spec("lib/README.md", "---\ntitle: notes\n---\n- also not a rule\n")?.is_empty()
     assert test_spec("src/README.md", "- **Not a rule.** A README needs paths: to be a spec.\n")?.is_empty()
 }
 
-test "a rules file without a question is a spec and needs bullets" {
+test "a rule file without a question is read as a spec and needs bullets" {
     let path = ".judgelint/rules/ruby.md"
     let rules = test_spec(path, "---\npaths: [\"**/*.rb\"]\n---\n- **No silent rescues.** Log or re-raise.\n")?
     assert rule_ids(rules) == ["ruby/no-silent-rescues"]
@@ -82,21 +82,21 @@ test "a rules file without a question is a spec and needs bullets" {
     assert bare is .Err(.NoFrontmatter { .. })
 }
 
-test "repeated bullets get distinct ids" {
+test "similar bullets get distinct ids" {
     let rules = test_spec("README.md", "---\npaths: [\"**/*.rb\"]\n---\n- Keep it short.\n- Keep it short, really.\n")?
     assert rule_ids(rules) == ["root/keep-it-short", "root/keep-it-short-really"]
     let rules = test_spec("README.md", "---\npaths: [\"**/*.rb\"]\n---\n- Keep it short.\n- Keep it short!\n")?
     assert rule_ids(rules) == ["root/keep-it-short", "root/keep-it-short-2"]
 }
 
-test "unknown spec keys and cohorts are errors" {
+test "an unknown key or cohort in a spec is an error" {
     let unknown = try parse_spec("README.md", "---\npaths: [\"x\"]\nquestions: oops\n---\n- A rule.\n", 0.7, false)
     assert unknown is .Err(_)
     let cohort = try parse_spec("README.md", "---\npaths: [\"x\"]\ncohort: by_repo\n---\n- A rule.\n", 0.7, false)
     assert cohort is .Err(_)
 }
 
-test "violation and compliant lines are the criteria" {
+test "violation and compliant lines become yes_means and no_means" {
     let rules = test_spec(
         "src/README.md",
         "---\npaths: [\"src/*.ts\"]\n---\n- **No I/O except through the injected Store.** No timers, no fetch.\n  violation: calls fetch, console, or a timer\n    directly, outside the Store\n  compliant: reads and writes only through the Store it's given\n- Keep it short.\n",
@@ -109,7 +109,7 @@ test "violation and compliant lines are the criteria" {
     let question = Question.new(io, Lines { first: 1, last: 40 }, .Verdict, .None, .None)
     assert question.form is .Choice { options } && options[0].about == io.yes_means && options[1].about == io.no_means
     assert short.yes_means == .None
-    // The model reads the criteria too.
+    // The prose sent to the model includes the criteria lines.
     assert (io.prose ?? "").contains("violation: calls fetch")
 }
 
@@ -119,7 +119,7 @@ test "CONVENTIONS.md needs no frontmatter" {
     assert root.id == "root/no-silent-rescues"
     assert root.paths.to_raw() == ["**/*"]
     assert root.applies_to("lib/a.rb")
-    // Markdown is documentation, not code.
+    // Markdown and lockfiles are excluded by default.
     assert !root.applies_to("docs/guide.md")
     assert !root.applies_to("Gemfile.lock")
     assert (root.prose ?? "").contains("# How we write code")
@@ -132,12 +132,12 @@ test "CONVENTIONS.md needs no frontmatter" {
     assert api.id == "src/api/handlers-should-stay-short"
     assert api.severity == .Warning
     assert api.applies_to("src/api/users.ts")
-    // A spec covers its own directory.
+    // A spec without paths applies only to its directory.
     assert !api.applies_to("src/web/users.ts")
     assert !api.applies_to("src/api/generated/client.ts")
 }
 
-test "Bad and Good blocks under a bullet are examples" {
+test "a rule gets the Bad and Good blocks under its bullet as examples" {
     let content = "---\nseverity: warning\n---\n- **No silent rescues.** Log or re-raise.\n\n  Bad:\n\n  ```ruby\n  rescue StandardError\n    nil\n  ```\n\n  **Good:**\n\n  ```ruby\n  rescue Timeout => e\n    raise\n  ```\n\n  ```\n  rescue => e\n    log(e)\n  ```\n\n  The last one logs, so it's fine.\n\n```ruby\n# Top-level code isn't an example.\n```\n\n- Keep it short.\n"
     let rules = test_spec("CONVENTIONS.md", content)?
     let rescues = rules[0]
@@ -149,13 +149,14 @@ test "Bad and Good blocks under a bullet are examples" {
     assert [e.name() for e in examples] == ["example.ruby", "example.ruby", "example"]
     assert examples[0].code == "rescue StandardError\n  nil\n"
     assert short.inline_examples.is_empty()
-    // The model reads the examples.
+    // The prose sent to the model includes the examples.
     assert (rescues.prose ?? "").contains("rescue StandardError")
 }
 
-test "frontmatter is a block of its own between two fences" {
+test "frontmatter needs at least one line between its --- lines" {
     assert test_spec("CONVENTIONS.md", "---\r\nseverity: warning\r\n---   \r\n- Keep it short.\r\n")?[0].severity == .Warning
-    // With no line between the fences there is no block, and the file is all body.
+    // With no line between the two --- lines there is no frontmatter, and the
+    // whole file is the body.
     assert test_spec("CONVENTIONS.md", "---\n---\n- Keep it short.\n")?.len() == 1
     assert test_spec("CONVENTIONS.md", "---\nseverity: warning\n---")?.is_empty()
 }

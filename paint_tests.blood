@@ -1,4 +1,4 @@
-/// Tests for terminal colors and for escaping what is printed.
+/// Tests for terminal colors and for escaping printed text.
 namespace judgelint
 
 test "control characters and workflow commands are escaped" {
@@ -13,7 +13,7 @@ test "control characters and workflow commands are escaped" {
     assert clean("lib/a::b.rb") == "lib/a::b.rb"
 }
 
-test "colors follow the stream unless the environment says otherwise" {
+test "colors are on for a terminal unless the environment overrides that" {
     provide { std.sys.Env.Test } {
         assert Paint.from_tty(true).on
         assert !Paint.from_tty(false).on
@@ -30,7 +30,7 @@ test "colors follow the stream unless the environment says otherwise" {
     }
 }
 
-test "paint wraps text in its style only when it is on" {
+test "styled adds color codes only when colors are on" {
     assert Paint { on: true }.styled("x", .BoldRed) == "\x1b[1;31mx\x1b[0m"
     assert Paint { on: false }.styled("x", .BoldRed) == "x"
 }

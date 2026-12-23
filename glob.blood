@@ -1,20 +1,20 @@
-/// Patterns that rules match paths against. `*` stays within a directory,
-/// `**/` spans any number of them, and `{a,b}` alternates. Wildcards don't
-/// match names that start with a dot.
+/// The patterns that rules match paths against. `*` matches within one
+/// directory, `**/` matches any number of directories, and `{a,b}` matches
+/// either alternative. Wildcards don't match names that start with a dot.
 namespace judgelint
 
-/// A pattern that can't be read.
+/// A malformed pattern.
 pub struct BadPattern {
     pub pattern: str
 }
 
-/// What the user is told.
+/// The message shown to the user.
 pub fn BadPattern.message(bad: BadPattern) -> str {
     "Bad pattern ${bad.pattern}"
 }
 
-/// One pattern, and whether it names a dotted part and so can match a
-/// hidden path.
+/// One pattern. `dotted` is true when the pattern has a part that starts with
+/// a dot, which lets it match hidden paths.
 priv struct Pattern {
     priv text: str
     priv dotted: bool
@@ -25,7 +25,7 @@ pub struct Patterns {
     priv patterns: Vec<Pattern>
 }
 
-/// Whether `path` has a part that starts with a dot.
+/// Whether `path` has a part that starts with a dot, other than `.` and `..`.
 pub fn is_hidden(path: str) -> bool {
     for part in path.split("/") {
         if part.starts_with(".") && part != "." && part != ".." { return true }
@@ -33,7 +33,8 @@ pub fn is_hidden(path: str) -> bool {
     false
 }
 
-/// Whether every `[` and `{` in `pattern` is closed and no escape dangles.
+/// Whether every `[` is closed, every `{` and `}` is paired, and the pattern
+/// doesn't end in a backslash.
 priv fn is_well_formed(pattern: str) -> bool {
     let depth: u64 = 0
     let i = 0
@@ -44,7 +45,8 @@ priv fn is_well_formed(pattern: str) -> bool {
                 i += 1
             },
             '[' => {
-                // A `]` right after the opening, or after a negation, is a member.
+                // A `]` directly after `[`, `[!` or `[^` is a member of the
+                // class and doesn't close it.
                 let at = i + 1
                 if at < pattern.len() && (pattern.byte(at) == '!' || pattern.byte(at) == '^') { at += 1 }
                 if at < pattern.len() && pattern.byte(at) == ']' { at += 1 }
@@ -64,7 +66,8 @@ priv fn is_well_formed(pattern: str) -> bool {
     depth == 0
 }
 
-/// The patterns in `raw`, in order.
+/// Builds the list from `raw`, in the same order. Fails on the first
+/// malformed pattern.
 pub fn Patterns.new(move raw: Vec<str>) -> Patterns fails { BadPattern } {
     let patterns = Vec.with_capacity<Pattern>(raw.len())
     for text in move raw {
@@ -80,8 +83,8 @@ pub fn Patterns.to_raw(patterns: Patterns) -> Vec<str> {
     [p.text.clone() for p in patterns.patterns]
 }
 
-/// Whether any pattern matches `path`. A hidden path is matched only by a
-/// pattern that names a dotted part.
+/// Whether any pattern matches `path`. A hidden path can only be matched by a
+/// pattern that has a dotted part.
 pub fn Patterns.is_match(patterns: Patterns, path: str) -> bool {
     let hidden = is_hidden(path)
     for p in patterns.patterns {
@@ -90,8 +93,8 @@ pub fn Patterns.is_match(patterns: Patterns, path: str) -> bool {
     false
 }
 
-/// `text` as a pattern that matches only itself: each wildcard character
-/// in a class of its own.
+/// Returns `text` as a pattern that matches only `text`. Each wildcard
+/// character is wrapped in a `[ ]` class.
 pub fn escape_pattern(text: str) -> str {
     let escaped = std.bytes.Bytes.with_capacity(text.len())
     let bytes: [u8] = text

@@ -1,7 +1,7 @@
 /// Tests for running git.
 namespace judgelint
 
-test "lists a repository's files and fails when git does" {
+test "lists a repository's files and reports an error when git fails" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
         let dir = std.test.TempDir.with_prefix("judgelint")?
         defer std.test.TempDir.close_quiet(move dir)
@@ -21,7 +21,7 @@ test "lists a repository's files and fails when git does" {
     }
 }
 
-test "a commit lists its regular files and reads them" {
+test "a commit reads its regular files and skips links" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
         let dir = std.test.TempDir.with_prefix("judgelint")?
         defer std.test.TempDir.close_quiet(move dir)
@@ -38,7 +38,7 @@ test "a commit lists its regular files and reads them" {
     }
 }
 
-test "refs git could read as options or ranges" {
+test "refs that git could read as options or ranges are rejected" {
     for good in ["main", "origin/main", "v1.2.0", "feature/x-y", "HEAD~1", "HEAD^", "3f2a9c1"] {
         assert (try check_ref(good)) is .Ok(_)
     }

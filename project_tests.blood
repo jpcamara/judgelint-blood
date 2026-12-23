@@ -1,7 +1,7 @@
-/// Tests for the project: what it finds and what it will read.
+/// Tests for which files a project finds and which files it will read.
 namespace judgelint
 
-/// The text of `path`, if it's sent.
+/// The text of `path`, or none if the file can't be sent.
 priv fn sent_text(project: Project, path: str) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { Project.Error } {
     let text = std.bytes.Bytes.new()
     match project.read_into(path, mut text)? {
@@ -10,7 +10,7 @@ priv fn sent_text(project: Project, path: str) -> Option<str> needs { std.sys.Fs
     }
 }
 
-/// Why `path` isn't sent, if it isn't.
+/// The reason `path` can't be sent, or none if it can.
 priv fn unsent(project: Project, path: str) -> Option<Unsendable> needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { Project.Error } {
     let text = std.bytes.Bytes.new()
     match project.read_into(path, mut text)? {
@@ -35,7 +35,7 @@ test "reads only regular files inside the project" {
         defer Project.close(move project)
 
         assert sent_text(project, "app/a.rb")? == .Some("inside\n")
-        // A link within is followed.
+        // A link to a file inside the project is followed.
         assert sent_text(project, "./app/same.rb")? == .Some("inside\n")
         for out in ["app/out.rb", "linked/secret.txt", "../secret.txt", secret] {
             let read: Option<Option<Unsendable>> = try unsent(project, out)
@@ -57,14 +57,14 @@ test "binary and large files are not sent" {
         defer Project.close(move project)
         assert unsent(project, "blob")? is .Some(.Binary)
         assert unsent(project, "big")? is .Some(.TooLarge)
-        // Text that isn't UTF-8 is sent with a stand-in.
+        // Invalid UTF-8 is replaced with U+FFFD and the file is still sent.
         assert sent_text(project, "latin.rb")? == .Some("caf\u{fffd}\n")
         assert is_binary_format("logo.PNG") && is_binary_format("a/b.tar.gz")
         assert !is_binary_format("a.rb") && !is_binary_format(".png") && !is_binary_format("png")
     }
 }
 
-test "a config must be a small regular file inside" {
+test "a project config must be inside the project, and a named config can be anywhere" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc } {
         let outside = std.test.TempDir.with_prefix("judgelint")?
         defer std.test.TempDir.close_quiet(move outside)
@@ -99,7 +99,7 @@ test "a pull request is read as committed" {
             assert sent_text(pull_request, "app/a.rb")? == .Some("committed\n")
             assert unsent(pull_request, "app/new.rb")? is .Some(.Ignored)
         }
-        // The working tree otherwise.
+        // A working-tree project reads the files on disk.
         let project = Project.open(Git.from_dir(root), .WorkingTree)?
         defer Project.close(move project)
         assert sent_text(project, "app/a.rb")? == .Some("written over\n")
@@ -107,7 +107,7 @@ test "a pull request is read as committed" {
     }
 }
 
-test "a path to nothing doesn't lead to a file" {
+test "a missing file or a broken link is reported as not leading to a file" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc } {
         let dir = std.test.TempDir.with_prefix("judgelint")?
         defer std.test.TempDir.close_quiet(move dir)
@@ -122,7 +122,7 @@ test "a path to nothing doesn't lead to a file" {
     }
 }
 
-test "a file is read by name from its open directory, or the long way" {
+test "a file is read from its open directory, with read_into as the fallback" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc } {
         let dir = std.test.TempDir.with_prefix("judgelint")?
         defer std.test.TempDir.close_quiet(move dir)
@@ -138,7 +138,7 @@ test "a file is read by name from its open directory, or the long way" {
         assert project.read_from_into(models, "app/models/a.rb", mut text)? is .Text && text == b"one\n"
         assert project.read_from_into(models, "app/models/same.rb", mut text)? is .Text && text == b"one\n"
         assert project.read_from_into(models, "app/models/none.rb", mut text)? is .Unsendable { .. }
-        // A directory reached through a link isn't opened.
+        // open_dir refuses a directory that is a link.
         let linked = try project.open_dir("app/linked")
         match move linked {
             .Ok(opened) => {
@@ -150,7 +150,7 @@ test "a file is read by name from its open directory, or the long way" {
     }
 }
 
-test "patterns find files and directories outside what's hidden" {
+test "patterns skip hidden files unless the pattern names them" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc } {
         let dir = std.test.TempDir.with_prefix("judgelint")?
         defer std.test.TempDir.close_quiet(move dir)
@@ -166,7 +166,8 @@ test "patterns find files and directories outside what's hidden" {
         assert project.expand(["app/*.rb", "app/b.rb"])? == ["app/b.rb"]
         assert project.expand(["app/.cache/*.rb"])? == ["app/.cache/c.rb"]
         assert project.expand([".judgelint/rules/*.md"])? == [".judgelint/rules/r.md"]
-        // A link at the base of a pattern is walked through; one below it isn't.
+        // A link at the base of a pattern is followed. With `**`, links below
+        // the base are not.
         assert project.expand(["linked/**/*.rb"])? == ["linked/b.rb", "linked/models/a.rb"]
         assert project.directories("app/*")? == ["app/models"]
         assert project.directories("*")? == ["app", "linked"]

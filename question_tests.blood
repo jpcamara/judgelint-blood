@@ -5,7 +5,7 @@ priv fn verdict_question(rule: Rule, first: u64, last: u64, move changed: Option
     Question.new(rule, Lines { first, last }, .Verdict, .None, move changed)
 }
 
-test "a question is worded for its scope and its lines" {
+test "the wording depends on the rule's scope and the lines asked about" {
     let window = verdict_question(test_rule("smell", "")?, 41, 80, .None)
     assert window.key == "smell.41-80"
     assert window.instructions == "Look at lines 41-80 of the file; the rest is context. Does this code smell? Answer yes only when those lines do it, not when the question doesn't apply."
@@ -24,7 +24,7 @@ test "a question is worded for its scope and its lines" {
     assert verdict_question(validates, 1, 100, .None).instructions == "Does it validate input first?"
 }
 
-test "a convention is a choice and asks where" {
+test "a convention gets a choice question and a where question" {
     let rule = test_bullet("No fetch outside the Store.")?
     let verdict = verdict_question(rule, 41, 80, .None)
     let place = Question.new(rule, Lines { first: 41, last: 80 }, .Where, .Some(["L41", "L42"]), .None)
@@ -44,7 +44,7 @@ test "a convention is a choice and asks where" {
     assert Question.new(rule, Lines { first: 1, last: 3 }, .Where, .None, .None).form is .Choice { options } && options.len() == 3
 }
 
-test "a question is filed under a digest of its wording, as the Rust version computed it" {
+test "a question's digest matches the one the Rust version computes" {
     let smell = verdict_question(test_rule("smell", "yes_means: It smells.")?, 1, 40, .None)
     let json = "[\"Look at lines 1-40 of the file; the rest is context. Does this code smell? Answer yes only when those lines do it, not when the question doesn't apply.\",\"It smells.\",\"\",[]]"
     assert smell.digest == std.enc.hex_32(std.crypto.sha256(json))

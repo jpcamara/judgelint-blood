@@ -1,5 +1,6 @@
 #!/usr/bin/env ruby
-# Writes a project of small source files under a CONVENTIONS.md with two bullets.
+# Writes a project of COUNT small Ruby files and a CONVENTIONS.md with two
+# bullets. With --git, it commits them to a new repository.
 # usage: fixture.rb DIR COUNT [--git]
 require "fileutils"
 

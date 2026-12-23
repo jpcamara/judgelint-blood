@@ -3,7 +3,7 @@ namespace judgelint
 
 priv const TEST_CACHE: str = "/project/.judgelint/cache.bin"
 
-/// What a newly opened cache at `path` holds under `key`.
+/// The values that a newly opened cache at `path` has for `key`.
 priv fn saved(path: str, key: [u8]) -> Option<Vec<f64>> needs { std.sys.Fs } fails { Cache.Error } {
     let cache = Cache.open(path)?
     defer Cache.close(move cache)
@@ -11,7 +11,7 @@ priv fn saved(path: str, key: [u8]) -> Option<Vec<f64>> needs { std.sys.Fs } fai
     if cache.get_into(mut Cache.Reader {}, key, mut values)? { .Some(values) } else { .None }
 }
 
-/// Puts `values` under `key` in the cache at `path`, in a run of its own.
+/// Opens the cache at `path` as a separate run and saves `values` under `key`.
 priv fn save(path: str, key: [u8], values: [f64]) needs { std.sys.Fs } fails { Cache.Error } {
     let cache = Cache.open(path)?
     let added = Cache.Additions {}
@@ -20,7 +20,7 @@ priv fn save(path: str, key: [u8], values: [f64]) needs { std.sys.Fs } fails { C
     cache.flush(mut added)?
 }
 
-/// A key of sevens that ends in `last`.
+/// A key whose bytes are all 7 except the last, which is `last`.
 priv fn alike(last: u8) -> [u8; 32] {
     let key: [u8; 32] = [7; 32]
     key[31] = last
@@ -42,7 +42,7 @@ test "a cache stores, reads and replaces answers" {
         assert saved(TEST_CACHE, a)? == .Some([0.9])
         assert saved(TEST_CACHE, b)? == .Some([0.1, 0.2, 0.7])
         save(TEST_CACHE, a, [0.3])?
-        // A torn record at the end is dropped.
+        // A partial record at the end of the file is ignored.
         {
             let file = std.sys.Fs.open(TEST_CACHE, .Append)?
             defer std.sys.Fs.close_quiet(move file)
@@ -56,7 +56,7 @@ test "a cache stores, reads and replaces answers" {
     }
 }
 
-test "the file is a header and a record for each answer" {
+test "the file is a header followed by one record per answer" {
     provide { std.sys.MemFs } {
         let key = Cache.key("q", "s", "m")
         save(TEST_CACHE, key, [0.5, 1.0])?
@@ -71,7 +71,7 @@ test "the file is a header and a record for each answer" {
     }
 }
 
-test "runs that share a cache keep each other's answers" {
+test "runs that share a cache don't overwrite each other's answers" {
     provide { std.sys.MemFs } {
         let a = Cache.key("a", "s", "m")
         let b = Cache.key("b", "s", "m")
@@ -98,7 +98,7 @@ test "runs that share a cache keep each other's answers" {
     }
 }
 
-test "the key is the question, state and model" {
+test "the key depends on the question, the state and the model" {
     let keys = [Cache.key("q", "s", "m"), Cache.key("q2", "s", "m"), Cache.key("q", "s2", "m"), Cache.key("q", "s", "m2")]
     for i in 0..keys.len() {
         for j in i + 1..keys.len() { assert keys[i] != keys[j] }
@@ -106,9 +106,9 @@ test "the key is the question, state and model" {
     assert Cache.key("q", "s", "m") == keys[0]
 }
 
-test "misses and keys that start alike" {
+test "keys with the same first bytes are told apart, and unknown keys miss" {
     provide { std.sys.MemFs } {
-        // Nothing saved yet.
+        // The cache file doesn't exist yet.
         assert saved(TEST_CACHE, alike(1))? == .None
         {
             let cache = Cache.open(TEST_CACHE)?
@@ -123,7 +123,7 @@ test "misses and keys that start alike" {
     }
 }
 
-test "the latest answer wins across saves" {
+test "the latest answer for a key is the one returned" {
     provide { std.sys.MemFs } {
         let a = Cache.key("a", "s", "m")
         let b = Cache.key("b", "s", "m")
@@ -136,7 +136,7 @@ test "the latest answer wins across saves" {
             cache.insert(mut added, a, [0.5])?
             cache.insert(mut added, b, [0.75])?
             cache.flush(mut added)?
-            // A saved cache can take more answers.
+            // A cache can be flushed more than once.
             cache.insert(mut added, c, [1.0])?
             cache.flush(mut added)?
         }
@@ -182,17 +182,17 @@ test "a file that isn't a cache is an error" {
         std.sys.Fs.write("/cache.bin", b"{not json")?
         let opened = try saved("/cache.bin", Cache.key("q", "s", "m"))
         assert opened is .Err(bad) && bad.message().contains("delete it")
-        // It's left as it was.
+        // The file is not modified.
         assert std.sys.Fs.read_text("/cache.bin")? == "{not json"
 
-        // An empty file is an empty cache.
+        // An empty file is treated as an empty cache.
         std.sys.Fs.write("/empty.bin", [])?
         save("/empty.bin", Cache.key("q", "s", "m"), [0.5])?
         assert saved("/empty.bin", Cache.key("q", "s", "m"))? == .Some([0.5])
     }
 }
 
-test "a cache that is a link is an error" {
+test "a cache file or directory that is a symbolic link is an error" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/dir")?
         std.sys.Fs.write("/dir/elsewhere.bin", [])?
@@ -205,7 +205,7 @@ test "a cache that is a link is an error" {
     }
 }
 
-test "without a path nothing is kept" {
+test "a cache that is off stores nothing" {
     provide { std.sys.MemFs } {
         let cache = Cache.new()
         let added = Cache.Additions {}
@@ -232,9 +232,10 @@ test "a cache replaced during the run isn't written to" {
     }
 }
 
-test "answers are read from the file as it is, a block at a time" {
+test "answers are read a block at a time, in any order" {
     provide { std.sys.MemFs } {
-        // More than a block of answers, each long enough to cross one.
+        // The answers take more than one block, and a record can start inside
+        // the current block and end outside it.
         let long: Vec<f64> = [i.to_f64() for i in 0..400]
         {
             let cache = Cache.open(TEST_CACHE)?
@@ -247,7 +248,7 @@ test "answers are read from the file as it is, a block at a time" {
         defer Cache.close(move cache)
         let values: Vec<f64> = []
         let reader = Cache.Reader {}
-        // Out of the order they were saved in, and one twice.
+        // Read in a different order from the saved order, with one key twice.
         let asked: Vec<u64> = [19, 0, 7, 7, 12]
         for i in asked {
             assert cache.get_into(mut reader, Cache.key("$i", "s", "m"), mut values)?
@@ -257,7 +258,7 @@ test "answers are read from the file as it is, a block at a time" {
     }
 }
 
-test "a cache cut short while it's read is an error" {
+test "a cache truncated during the run is an error when read" {
     provide { std.sys.MemFs } {
         save(TEST_CACHE, alike(1), [0.5, 0.25])?
         let cache = Cache.open(TEST_CACHE)?
@@ -273,7 +274,7 @@ test "a cache cut short while it's read is an error" {
     }
 }
 
-test "a run that saves twice keeps both, and what another run saved between" {
+test "a run can save twice with another run's save in between" {
     provide { std.sys.MemFs } {
         let cache = Cache.open(TEST_CACHE)?
         defer Cache.close(move cache)
@@ -289,7 +290,7 @@ test "a run that saves twice keeps both, and what another run saved between" {
     }
 }
 
-test "a cache cut short between a run's saves isn't written to" {
+test "a cache truncated between a run's saves isn't written to" {
     provide { std.sys.MemFs } {
         let cache = Cache.open(TEST_CACHE)?
         defer Cache.close(move cache)

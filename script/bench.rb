@@ -1,42 +1,45 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
 
-# Times two judgelint binaries, the Rust one and this one, on the same
-# projects against one mock model on localhost.
+# Times the Rust and Blood judgelint binaries on the same projects, against
+# one mock model on localhost.
 #
 #   script/bench.rb RUST_BINARY BLOOD_BINARY [--work DIR] [--only CASE] [--git] [--json FILE]
 #
-# The cases:
+# Four cases use a mock that answers immediately:
 #
-#   plan   50,000 small files, --no-cache, and a max_cost_usd so low the run
-#          is refused once every request is planned.
-#   cold   5,000 such files and no cache file, --yes --format json: every
-#          request goes to the mock, and the answers are saved.
-#   warm   the same 5,000, every answer from a cache the Rust binary wrote.
-#   small  40 files in a git repository, warm, as text.
+#   plan   50,000 small files with --no-cache and a max_cost_usd low enough
+#          that the run is refused after every request is planned.
+#   cold   5,000 of the same files with no cache file, --yes --format json.
+#          Every request goes to the mock and the answers are saved.
+#   warm   The same 5,000 files, with every answer read from a cache that
+#          the Rust binary wrote.
+#   small  40 files in a git repository, warm, with text output.
 #
-# and three where the mock waits before it answers, as a model does:
+# Three more use a mock that waits before it answers, as a real model does:
 #
-#   slow    cold, with every answer 10 ms late: the mock is the slow part.
-#   flat    640 files, --yes --no-cache --format json, every answer 200 ms
-#           late.
-#   varied  the same 640, each answer late by an amount its request's body
-#           picks: 100 to 300 ms for most, 500 to 1000 ms for one in ten,
-#           2 s for one in fifty. The same request waits as long for both.
-#           How long a run takes then depends on which requests happen to
-#           go last, so each turn deals the waits anew and runs each binary
-#           once on that dealing.
+#   slow    The cold case with every answer delayed by 10 ms, so most of
+#           the time is spent waiting for the mock.
+#   flat    640 files, --yes --no-cache --format json, with every answer
+#           delayed by 200 ms.
+#   varied  The same 640 files, with a delay that depends on the request
+#           body: 100 to 300 ms for most requests, 500 to 1000 ms for one in
+#           ten, and 2 s for one in fifty. A request gets the same delay
+#           from both binaries. The time for a run depends on which
+#           requests happen to be sent last, so each round picks a new set
+#           of delays and runs each binary once with that set.
 #
-# Before a case is timed, both binaries run it once, and their exit status,
-# stdout and stderr must be the same, and say what the case is for: a
-# refusal, a request for each file, or none. Then hyperfine times them, a
-# few runs of one and a few of the other in turn, so drift in the machine
-# falls on both. Each run's wall, user and system time and peak resident
-# size are kept. The report gives the mean, standard deviation, median and
-# minimum of the wall time, and how many standard errors apart the two
-# means are. `--git` makes the plan, cold and warm projects git
-# repositories, where the files come from `git ls-files`, and leaves out
-# the three with a late mock, which don't depend on how files are found.
+# Before timing a case, the script runs both binaries once. Their exit
+# status, stdout and stderr must match, and stderr must show the expected
+# result: a refusal, a request for each file, or no requests. hyperfine then
+# times the binaries in alternating batches of a few runs, so that drift in
+# the machine affects both. The script records each run's wall, user and
+# system time and its peak resident size. The report gives the mean,
+# standard deviation, median and minimum of the wall time, and the number of
+# standard errors between the two means. `--git` makes the plan, cold and
+# warm projects git repositories, where the file list comes from
+# `git ls-files`. It skips the three delayed cases, because they don't
+# depend on how files are found.
 #
 # Needs hyperfine 2, rustc (for the mock) and git.
 
@@ -51,8 +54,9 @@ KEY = { "JUDGELINT_BENCH_KEY" => "bench" }.freeze
 
 Case = Struct.new(:name, :project, :files, :git, :args, :cost_limit, :cache, :says, :runs, :late, :dealt, keyword_init: true)
 
-# The cases where the mock answers late: `late` is the path that tells it
-# how, and `dealt` adds a number to it that changes from turn to turn.
+# The cases where the mock delays its answers. `late` is the path prefix
+# that selects the delay. With `dealt`, a number that changes every round is
+# appended to the path.
 def late_cases
   [
     Case.new(name: "slow", project: "many", files: 5_000, git: false, args: %w[--yes --format json],
@@ -78,7 +82,8 @@ def cases(git)
   git ? instant : instant + late_cases
 end
 
-# Builds the mock and starts it; returns its pid and port.
+# Builds the mock if its binary is out of date, and starts it. Returns its
+# pid and port.
 def start_mock(work)
   binary = File.join(work, "mock")
   source = File.join(HERE, "mock.rs")
@@ -90,8 +95,9 @@ def start_mock(work)
   [pid, Integer(out.gets)]
 end
 
-# Points a project's config at the mock, on the path that says how late it
-# answers and, for a case that's dealt, which way the waits fall this turn.
+# Writes a project's config so that it points at the mock. The path selects
+# the delay. For a `dealt` case it also has the round number, which selects
+# that round's set of delays.
 def point(dir, kase, port, turn)
   path = kase.dealt ? "#{kase.late}/#{turn + 1}" : kase.late
   config = +"models:\n  - provider: typesafe\n    api_base: http://127.0.0.1:#{port}#{path}\n    api_key_env: JUDGELINT_BENCH_KEY\n"
@@ -99,7 +105,7 @@ def point(dir, kase, port, turn)
   File.write(File.join(dir, ".judgelint.yml"), config)
 end
 
-# Makes a case's project, unless an earlier case made it.
+# Creates the project for a case, unless an earlier case already created it.
 def build(work, kase, port)
   dir = File.join(work, kase.git ? "#{kase.project}-git" : kase.project)
   unless File.exist?(File.join(dir, "CONVENTIONS.md"))
@@ -111,14 +117,16 @@ end
 
 def cache_file(dir) = File.join(dir, ".judgelint", "cache.bin")
 
-# One run, for its status and output.
+# Runs a binary once and returns its exit status, stdout and stderr.
 def observe(binary, kase, dir)
   FileUtils.rm_f(cache_file(dir)) if kase.cache == :absent
   out, err, status = Open3.capture3(KEY, binary, *kase.args, chdir: dir)
   [status.exitstatus, out, err]
 end
 
-# Both binaries must do the same, and what the case is for.
+# Checks that both binaries exit and print the same, and that stderr has
+# the text the case expects. For a warm case, the Rust binary writes the
+# cache first. Returns the exit status.
 def check_same(kase, dir, rust, blood)
   if kase.cache == :kept
     FileUtils.rm_f(cache_file(dir))
@@ -132,7 +140,8 @@ def check_same(kase, dir, rust, blood)
   seen[0][0]
 end
 
-# A few runs of one binary under hyperfine; returns each run's measurements.
+# Runs one binary a few times under hyperfine and returns each run's
+# measurements.
 def batch(binary, kase, dir, runs, warmup)
   json = File.join(dir, ".bench.json")
   command = ["hyperfine", "-N", "--runs", runs.to_s, "--warmup", warmup.to_s, "--metrics", "time_wall_clock,time_user,time_system,memory_peak_resident",
@@ -150,7 +159,8 @@ def mean(values) = values.sum / values.size
 def spread(values) = Math.sqrt(values.sum { |v| (v - mean(values))**2 } / (values.size - 1))
 def median(values) = values.sort.then { |s| (s[(s.size - 1) / 2] + s[s.size / 2]) / 2 }
 
-# What a binary's runs came to.
+# Summarizes one binary's runs. Aborts if a run exited with a status other
+# than `status`.
 def summary(runs, status)
   abort "a run exited #{runs.map { |r| r['exit_code'] }.uniq} instead of #{status}" unless runs.all? { |r| r["exit_code"] == status }
   wall = runs.map { |r| r.dig("time_wall_clock", "value") * 1000 }
@@ -162,9 +172,11 @@ def summary(runs, status)
   }
 end
 
-# Times the two in turn, three runs at a time, the first turns warming up
-# more, except where a run is seconds of waiting for the mock. A case
-# that's dealt has one run of each a turn, on the same dealing.
+# Times the binaries in alternating rounds of three runs each. The first two
+# rounds use two warmup runs and later rounds use one. A delayed case always
+# uses one, because each run spends seconds waiting for the mock. A `dealt`
+# case has one run of each binary per round, with no warmup, on the same set
+# of delays.
 def time(kase, dir, binaries, status, port)
   runs = binaries.to_h { |name, _| [name, []] }
   size = kase.dealt ? 1 : 3
@@ -182,9 +194,10 @@ def row(name, s)
          s[:median_ms], s[:min_ms], s[:user_ms], s[:system_ms], s[:peak_mb])
 end
 
-# How many standard errors apart the two means are: the noise the
-# difference has to clear. Where each turn dealt the waits anew, the runs
-# are compared turn by turn, since most of the spread is the dealing's.
+# The number of standard errors between the two means, which shows whether
+# the difference is larger than the noise. For a `dealt` case the runs are
+# compared round by round, because most of the spread comes from the delays,
+# which change every round.
 def errors_apart(rust, blood, dealt)
   if dealt
     gaps = rust[:wall_ms].zip(blood[:wall_ms]).map { |r, b| r - b }

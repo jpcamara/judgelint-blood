@@ -1,27 +1,28 @@
-/// Typed reads of a YAML mapping, for the config file and for frontmatter.
-/// A key the reader doesn't name is an error, so a misspelled setting is
-/// never silently ignored.
+/// Reads typed values from a YAML mapping. The config file and frontmatter
+/// both use it. An unknown key is an error, so a misspelled setting isn't
+/// silently ignored.
 namespace judgelint
 
-/// Why a YAML mapping can't be used. Every message starts with the file.
+/// A reason a YAML mapping can't be used. Every message starts with the
+/// file's path.
 pub enum BadYaml {
-    /// The text isn't YAML, or is more than a config would hold.
+    /// The text isn't valid YAML, or it exceeds `YAML_LIMITS`.
     Syntax { path: str, line: u64, column: u64, detail: str }
     /// The document isn't a mapping.
     NotMapping { path: str }
-    /// A key the mapping doesn't take; `known` are those it does.
+    /// A key the mapping doesn't accept. `known` lists the keys it does accept.
     UnknownKey { path: str, key: str, known: Vec<str> }
     /// A key written twice in one mapping.
     DuplicateKey { path: str, key: str }
-    /// A tag that asks for a type of its own.
+    /// A tag other than YAML's core tags, such as `!ruby/sym`.
     Tag { path: str, tag: str }
-    /// A word that isn't one of the few its key takes.
+    /// A value that isn't one of the words its key accepts.
     UnknownVariant { path: str, found: str, expected: Vec<str> }
-    /// A value that isn't what its key takes.
+    /// A value of the wrong type for its key.
     WrongKind { path: str, key: str, expected: str }
 }
 
-/// What the user is told.
+/// The message shown to the user.
 pub fn BadYaml.message(bad: BadYaml) -> str {
     match bad {
         .Syntax { path, line, column, detail } => "$path: $detail at line $line column $column",
@@ -34,7 +35,8 @@ pub fn BadYaml.message(bad: BadYaml) -> str {
     }
 }
 
-/// Configs and frontmatter are small: anything this large is something else.
+/// Limits for the YAML parser. Configs and frontmatter are small, so a
+/// document over these limits is refused.
 priv const YAML_LIMITS: yaml.Options = yaml.Options {
     max_depth: 32,
     max_nodes: 50_000,
@@ -42,15 +44,15 @@ priv const YAML_LIMITS: yaml.Options = yaml.Options {
     max_input_bytes: 1_048_576,
 }
 
-/// A YAML document whose root is a mapping, and the file it came from.
+/// A YAML document whose root is a mapping, with the path of its file.
 pub struct Fields {
     doc: yaml.Doc
-    /// The root mapping; none for a document with nothing in it.
+    /// The root mapping, or `.None` for an empty document.
     root: Option<yaml.NodeId>
     path: str
 }
 
-/// Whether `text` holds nothing but blank lines, comments and `---`.
+/// Whether `text` has only blank lines, comments and `---` lines.
 priv fn is_blank_yaml(text: str) -> bool {
     for line in text.lines() {
         let line = line.trim_view()
@@ -59,8 +61,9 @@ priv fn is_blank_yaml(text: str) -> bool {
     true
 }
 
-/// Reads `text`, from the file at `path`. A document with nothing in it has
-/// no keys.
+/// Parses `text`, the YAML from the file at `path`. An empty document parses
+/// to a `Fields` with no keys. Fails when the root isn't a mapping, or when
+/// the document has a custom tag or a duplicate key.
 pub fn Fields.parse(text: str, path: str) -> Fields fails { BadYaml } {
     if is_blank_yaml(text) {
         return Fields { doc: yaml.Doc.new(), root: .None, path: path.clone() }
@@ -75,11 +78,13 @@ pub fn Fields.parse(text: str, path: str) -> Fields fails { BadYaml } {
     fields
 }
 
-/// The tags YAML itself defines, like `!!str`, as the parser resolves them.
+/// The prefix of YAML's core tags, such as `!!str`, after the parser expands
+/// them.
 priv const CORE_TAGS: str = "tag:yaml.org,2002:"
 
-/// Fails if `node` or anything in it has a tag of its own, or a mapping
-/// with a key written twice: neither means what it seems to.
+/// Fails if `node` or anything under it has a tag outside YAML's core tags, or
+/// is a mapping with a duplicate key. Both are refused because the value
+/// judgelint reads might not be the value the author meant.
 priv fn Fields.refuse_unsafe(fields: Fields, node: yaml.NodeId) fails { BadYaml } {
     if fields.doc.tag(node) is .Some(tag) && !std.bytes.starts_with(tag, CORE_TAGS) {
         fail .Tag { path: fields.path.clone(), tag: std.text.from_utf8_lossy(tag) }
@@ -93,7 +98,7 @@ priv fn Fields.refuse_unsafe(fields: Fields, node: yaml.NodeId) fails { BadYaml 
     for child in fields.children(node) { fields.refuse_unsafe(child)? }
 }
 
-/// The keys of the mapping at `map`, in order.
+/// The keys of the mapping at `map`, in the order written.
 pub fn Fields.keys(fields: Fields, map: yaml.NodeId) -> Vec<str> {
     let keys: Vec<str> = []
     let cur = fields.doc.first_child(map)
@@ -112,70 +117,73 @@ pub fn Fields.allow_only(fields: Fields, map: yaml.NodeId, known: [str]) fails {
     }
 }
 
-/// The value of `key` in the mapping at `map`, unless it's missing or null.
+/// The value of `key` in the mapping at `map`, with an alias resolved. Returns
+/// `.None` when the key is missing or its value is null.
 pub fn Fields.value(fields: Fields, map: Option<yaml.NodeId>, key: str) -> Option<yaml.NodeId> {
     let node = fields.resolved(fields.doc.get(map?, key)?)?
     if fields.doc.is_null(node) { .None } else { .Some(node) }
 }
 
-/// The node an alias stands for, or `node` itself.
+/// The node an alias refers to, or `node` when it isn't an alias.
 priv fn Fields.resolved(fields: Fields, node: yaml.NodeId) -> Option<yaml.NodeId> {
     if fields.doc.kind(node) == .Alias { fields.doc.resolve(node) } else { .Some(node) }
 }
 
-/// The failure for `found` at a key that takes one of `expected`.
+/// The error for `found` at a key that accepts only the words in `expected`.
 pub fn Fields.unknown_variant(fields: Fields, found: str, expected: [str]) -> BadYaml {
     .UnknownVariant { path: fields.path.clone(), found: found.clone(), expected: expected.to_vec() }
 }
 
-/// The failure for a value at `key` that isn't `expected`.
+/// The error for a value at `key` that should be `expected`.
 pub fn Fields.wrong(fields: Fields, key: str, expected: str) -> BadYaml {
     .WrongKind { path: fields.path.clone(), key: key.clone(), expected: expected.clone() }
 }
 
-/// The text at `key`: any scalar, as written.
+/// The text at `key`. Any scalar is accepted and returned as written, so `5`
+/// reads as "5".
 pub fn Fields.text(fields: Fields, map: Option<yaml.NodeId>, key: str) -> Option<str> fails { BadYaml } {
     let node = fields.value(map, key)?
     if fields.doc.kind(node) != .Scalar { fail fields.wrong(key, "text") }
     fields.doc.as_str(node)
 }
 
-/// The text at `key`, where a number or a boolean isn't text: `"5"` is,
-/// `5` isn't. A model's entry is read this way.
+/// The text at `key`, refusing an unquoted number or boolean. `"5"` is text
+/// and `5` isn't. Model entries are read this way.
 pub fn Fields.typed_text(fields: Fields, map: Option<yaml.NodeId>, key: str) -> Option<str> fails { BadYaml } {
     let node = fields.value(map, key)?
     if fields.doc.kind(node) != .Scalar || fields.plain(node) != .Text { fail fields.wrong(key, "text") }
     fields.doc.as_str(node)
 }
 
-/// The text of the scalar at `node`, unless it's a number, a boolean or null.
+/// The text of the scalar at `node`. Returns `.None` for an unquoted number,
+/// boolean or null.
 pub fn Fields.name(fields: Fields, node: yaml.NodeId) -> Option<str> {
     if fields.plain(node) == .Text { fields.doc.as_str(node) } else { .None }
 }
 
-/// The decimal number at `key`. One in quotes is still the number.
+/// The decimal number at `key`. A quoted number is accepted too.
 pub fn Fields.number(fields: Fields, map: Option<yaml.NodeId>, key: str) -> Option<f64> fails { BadYaml } {
     let node = fields.value(map, key)?
     if fields.doc.kind(node) != .Scalar { fail fields.wrong(key, "a number") }
     .Some(decimal_of((fields.doc.as_str(node) ?? "").trim()) ?? fail fields.wrong(key, "a number"))
 }
 
-/// The number at `key`, where one in quotes is text.
+/// The number at `key`. A quoted number is text and is refused.
 pub fn Fields.typed_number(fields: Fields, map: Option<yaml.NodeId>, key: str) -> Option<f64> fails { BadYaml } {
     let node = fields.value(map, key)?
     if fields.doc.kind(node) != .Scalar { fail fields.wrong(key, "a number") }
     .Some(fields.plain(node).to_f64() ?? fail fields.wrong(key, "a number"))
 }
 
-/// The whole number at `key`, 0 or more.
+/// The whole number at `key`. A negative number or a fraction is refused.
 pub fn Fields.count(fields: Fields, map: Option<yaml.NodeId>, key: str) -> Option<u64> fails { BadYaml } {
     let node = fields.value(map, key)?
     if fields.doc.kind(node) == .Scalar && fields.plain(node) is .Whole { negative: false, size } { return .Some(size) }
     fail fields.wrong(key, "a whole number")
 }
 
-/// The texts at `key`, written as one value or a list of them. A number or
-/// a boolean isn't text here.
+/// The list of texts at `key`. A single value is read as a list of one. An
+/// item that is an unquoted number, boolean or null is refused.
 pub fn Fields.list(fields: Fields, map: Option<yaml.NodeId>, key: str) -> Option<Vec<str>> fails { BadYaml } {
     let node = fields.value(map, key)?
     let items: Vec<yaml.NodeId> = if fields.doc.kind(node) == .Seq { fields.children(node) } else { [node] }
@@ -189,21 +197,23 @@ pub fn Fields.list(fields: Fields, map: Option<yaml.NodeId>, key: str) -> Option
     .Some(texts)
 }
 
-/// The mapping at `key`. A key with nothing after it isn't one.
+/// The mapping at `key`, or `.None` when the key is missing. A key with a null
+/// value fails, because null isn't a mapping.
 pub fn Fields.mapping(fields: Fields, map: Option<yaml.NodeId>, key: str) -> Option<yaml.NodeId> fails { BadYaml } {
     let node = fields.resolved(fields.doc.get(map?, key)?)?
     if fields.doc.kind(node) != .Map { fail fields.wrong(key, "a mapping") }
     .Some(node)
 }
 
-/// Whether the value at `node` can be sent as JSON: no number in it is
-/// infinite or not a number.
+/// Whether the value at `node` can be sent as JSON. JSON has no infinity or
+/// NaN, so a value that contains either can't.
 pub fn Fields.is_json(fields: Fields, node: yaml.NodeId) -> bool {
     if fields.doc.kind(node) != .Scalar { return fields.children(node).all({ child => fields.is_json(child) }) }
     !(fields.plain(node) is .Number { value } && !value.is_finite())
 }
 
-/// The children of a sequence, or a mapping's keys and values in turn.
+/// The items of a sequence, or the alternating keys and values of a mapping,
+/// with aliases resolved.
 pub fn Fields.children(fields: Fields, parent: yaml.NodeId) -> Vec<yaml.NodeId> {
     let found: Vec<yaml.NodeId> = []
     let cur = fields.doc.first_child(parent)
@@ -214,9 +224,9 @@ pub fn Fields.children(fields: Fields, parent: yaml.NodeId) -> Vec<yaml.NodeId> 
     found
 }
 
-/// What a scalar written without quotes is. The words and number forms are
-/// those the Rust version's YAML reader took: `yes` and `off` are booleans,
-/// `1_000` and `0b11` whole numbers.
+/// The type of a scalar written without quotes. The accepted words and number
+/// forms match the Rust version's YAML reader. `yes` and `off` are booleans,
+/// and `1_000` and `0b11` are whole numbers.
 @derive(Copy, Eq)
 pub enum Plain {
     Null
@@ -226,7 +236,7 @@ pub enum Plain {
     Text
 }
 
-/// What `text` is when it's written without quotes.
+/// The type of `text` when it's written without quotes.
 pub fn Plain.parse(text: str) -> Plain {
     if text.is_empty() || text == "~" || text == "null" || text == "Null" || text == "NULL" { return .Null }
     if ["y", "yes", "on", "true"].any({ word => std.text.eq_ignore_ascii_case(word, text) }) { return .Flag { on: true } }
@@ -237,24 +247,27 @@ pub fn Plain.parse(text: str) -> Plain {
     if decimal_of(text) is .Some(value) { .Number { value } } else { .Text }
 }
 
-/// The number `text` writes in decimal, with a fraction and an exponent at
-/// most, or as `.inf` or `.nan`. One too large to hold isn't a number.
+/// Parses `text` as a decimal number, which can have a sign, a fraction and
+/// an exponent, or as `.inf` or `.nan`. Returns `.None` for other text and
+/// for a number too large for an f64.
 priv fn decimal_of(text: str) -> Option<f64> {
     let digits = if text.starts_with("-") || text.starts_with("+") { text[1..] } else { text }
     if [".inf", ".Inf", ".INF"].any({ word => word == digits }) {
         return .Some(if text.starts_with("-") { std.f64.NEG_INFINITY } else { std.f64.INFINITY })
     }
     if [".nan", ".NaN", ".NAN"].any({ word => word == text }) { return .Some(std.f64.NAN) }
-    // `parse_f64` also takes the words inf and nan, which are text here.
+    // `parse_f64` also accepts the words inf and nan. YAML reads those as
+    // text, so anything that doesn't start with a digit or `.` is refused.
     let first: [u8] = digits
     if first.is_empty() || !(std.text.is_ascii_digit(first[0]) || first[0] == '.') { return .None }
     let value: Option<f64> = try std.num.parse_f64(text)
     value.filter { value => value.is_finite() }
 }
 
-/// The whole number `digits` writes, without a sign: decimal, or hex, octal
-/// or binary after `0x`, `0o` or `0b`, with single `_` between digits. A
-/// decimal with a leading zero isn't one, nor is one past `u64`.
+/// Parses `digits`, an unsigned whole number. It is decimal, or hex, octal or
+/// binary after `0x`, `0o` or `0b`, and can have single `_` characters
+/// between digits. Returns `.None` for a decimal with a leading zero and for
+/// a number too large for a `u64`.
 priv fn whole_of(digits: str) -> Option<u64> {
     let bytes: [u8] = digits
     let radix: u8 = if bytes.len() < 2 || bytes[0] != '0' {
@@ -284,7 +297,7 @@ priv fn whole_of(digits: str) -> Option<u64> {
     if after_digit { .Some(size) } else { .None }
 }
 
-/// The number a plain scalar is, if it's one.
+/// The value of a plain scalar as an f64, or `.None` when it isn't a number.
 priv fn Plain.to_f64(plain: Plain) -> Option<f64> {
     match plain {
         .Whole { negative, size } => .Some(if negative { -size.to_f64() } else { size.to_f64() }),
@@ -293,20 +306,20 @@ priv fn Plain.to_f64(plain: Plain) -> Option<f64> {
     }
 }
 
-/// What the scalar at `node` is: text when it's quoted, and otherwise what
-/// its words read as.
+/// The type of the scalar at `node`. A quoted scalar is text. An unquoted
+/// scalar has the type that `Plain.parse` gives its text.
 priv fn Fields.plain(fields: Fields, node: yaml.NodeId) -> Plain {
     if fields.is_unquoted(node) { Plain.parse(fields.doc.as_str(node) ?? "") } else { .Text }
 }
 
-/// Whether `node` is a scalar written without quotes, which YAML reads as a
-/// number, a boolean or null when it looks like one.
+/// Whether `node` is a scalar written without quotes. YAML reads such a scalar
+/// as a number, a boolean or null when it has that form.
 pub fn Fields.is_unquoted(fields: Fields, node: yaml.NodeId) -> bool {
     fields.doc.kind(node) == .Scalar && fields.doc.scalar_style(node) == .Plain
 }
 
-/// Appends the value at `node` as JSON: what a YAML value is when it's sent
-/// to a model's endpoint.
+/// Appends the value at `node` as JSON. A YAML value is sent to a model's
+/// endpoint in this form.
 pub fn Fields.push_json(fields: Fields, mut out: std.bytes.Bytes, node: yaml.NodeId) {
     let doc = fields.doc
     match doc.kind(node) {
@@ -342,7 +355,8 @@ pub fn Fields.push_json(fields: Fields, mut out: std.bytes.Bytes, node: yaml.Nod
     }
 }
 
-/// Appends a scalar as the JSON value its YAML reads as.
+/// Appends a scalar as JSON null, a boolean, a number or a string, according
+/// to its YAML type.
 priv fn Fields.push_scalar_json(fields: Fields, mut out: std.bytes.Bytes, node: yaml.NodeId) {
     match fields.plain(node) {
         .Null => out.push_str("null"),
@@ -356,9 +370,9 @@ priv fn Fields.push_scalar_json(fields: Fields, mut out: std.bytes.Bytes, node: 
     }
 }
 
-/// Appends a number as JSON, as the Rust version wrote one: the shortest
-/// digits that read back the same, with `.0` on a whole number and an
-/// exponent only below 0.00001 or from 1e16 up.
+/// Appends a number as JSON in the Rust version's format. The format uses the
+/// fewest digits that read back as the same number, `.0` on a whole number,
+/// and an exponent only below 0.00001 or from 1e16 up.
 pub fn push_json_number(mut out: std.bytes.Bytes, number: f64) {
     let text = "$number"
     if number >= 0.00001 && number < 0.0001 && (try text.find("e")) is .Ok(e) {

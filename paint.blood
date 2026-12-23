@@ -1,10 +1,10 @@
-/// Colors for a terminal. They're on when the stream is a terminal, unless
-/// NO_COLOR is set or TERM is dumb. FORCE_COLOR turns them on anywhere, so
-/// piped output can be colored too. With colors off, text passes through
-/// unchanged.
+/// Colors for a terminal. Colors are on when the stream is a terminal. NO_COLOR
+/// or a TERM of dumb turns them off. Otherwise FORCE_COLOR turns them on for
+/// any stream, so piped output can be colored too. With colors off, text is
+/// returned unchanged.
 namespace judgelint
 
-/// A way to show text on a terminal.
+/// A text style for a terminal.
 @derive(Copy, Eq)
 pub enum Style {
     Bold
@@ -37,12 +37,13 @@ pub struct Paint {
     pub on: bool
 }
 
-/// Whether the environment sets `name` to something.
+/// Whether the environment variable `name` is set and not empty.
 priv fn env_is_set(name: str) -> bool needs { std.sys.Env } {
     if std.sys.Env.var(name) is .Some(value) { !value.is_empty() } else { false }
 }
 
-/// The paint for a stream that is or isn't a terminal.
+/// The paint for a stream, given whether the stream is a terminal. A
+/// FORCE_COLOR of 0 doesn't turn colors on.
 pub fn Paint.from_tty(tty: bool) -> Paint needs { std.sys.Env } {
     if env_is_set("NO_COLOR") || std.sys.Env.var("TERM") == .Some("dumb") {
         return Paint { on: false }
@@ -53,7 +54,7 @@ pub fn Paint.from_tty(tty: bool) -> Paint needs { std.sys.Env } {
     Paint { on: tty }
 }
 
-/// `text` in `style`, or as it is when colors are off.
+/// Returns `text` in `style`, or unchanged when colors are off.
 pub fn Paint.styled(paint: Paint, text: str, style: Style) -> str {
     if paint.on { "\x1b[${style.code()}m$text\x1b[0m" } else { text.clone() }
 }
@@ -63,7 +64,7 @@ priv fn is_control(c: u32) -> bool {
     c != '\t' && (c < 0x20 || (c >= 0x7f && c <= 0x9f))
 }
 
-/// Whether `text` holds a control character other than a tab.
+/// Whether `text` contains a control character other than a tab.
 priv fn has_control(text: str) -> bool {
     for c in text.chars() {
         if is_control(c) { return true }
@@ -71,17 +72,18 @@ priv fn has_control(text: str) -> bool {
     false
 }
 
-/// Whether a CI system could read a command from a line holding `text`.
+/// Whether a CI system could read a command from a line that contains `text`.
 priv fn has_command(text: str) -> bool {
     text.trim_start().starts_with("::") || text.contains("##")
 }
 
-/// `text` with control characters escaped, for text from a file name, a
-/// repository or an endpoint: a newline or an escape sequence in it could
-/// otherwise forge a line of output. So could a CI command: GitHub Actions
-/// reads one from a line that starts with `::` or holds `##[`, Azure
-/// Pipelines from `##vso[` and TeamCity from `##teamcity[`. A leading `::`
-/// gets a backslash, and so does each `#` after another.
+/// Returns `text` with control characters other than tabs escaped. It is used
+/// on text that comes from a file name, a repository or an endpoint, where a
+/// newline or an escape sequence could forge a line of output. A CI command
+/// could do the same. GitHub Actions reads a command from a line that starts
+/// with `::` or contains `##[`, Azure Pipelines from `##vso[`, and TeamCity
+/// from `##teamcity[`. A leading `::` gets a backslash in front, and so does
+/// every `#` that follows another `#`.
 pub fn clean(text: str) -> str {
     if !has_command(text) && !has_control(text) {
         return text.clone()
