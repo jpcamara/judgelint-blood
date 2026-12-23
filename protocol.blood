@@ -384,9 +384,9 @@ priv fn read_keyed(answers: std.json.Cursor, questions: std.arena.Arena<Question
     if missing < asked.len() { set_answer(mut into, missing, .SystemOne, .None, questions[asked[missing]])? }
 }
 
-/// The name a Decisions answer carries, or none.
-priv fn answer_name(answer: std.json.Cursor) -> str {
-    text_at(member(.Some(answer), "name")) ?? ""
+/// The name a Decisions answer carries, when it has one that isn't empty.
+priv fn answer_name(answer: std.json.Cursor) -> Option<str> {
+    text_at(member(.Some(answer), "name")).filter { name => !name.is_empty() }
 }
 
 /// Where the answer to `question` is in a Decisions list: the one with its
@@ -398,11 +398,12 @@ priv fn decision_index(answers: std.json.Cursor, question: Question, mut taken: 
     let unnamed: u64 = 0
     let next: Option<u64> = .None
     while (entries.next_elem() ?? .None) is .Some(entry) {
-        let name = answer_name(entry)
-        if name == question.key { return .Some(at) }
-        if name.is_empty() {
-            if unnamed == taken { next = .Some(at) }
-            unnamed += 1
+        match answer_name(entry) {
+            .Some(name) => if name == question.key { return .Some(at) },
+            .None => {
+                if unnamed == taken { next = .Some(at) }
+                unnamed += 1
+            },
         }
         at += 1
     }

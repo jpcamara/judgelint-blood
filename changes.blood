@@ -89,14 +89,13 @@ priv fn escape_ascii(bytes: [u8]) -> str {
 /// a stand-in for the bytes that aren't, a path could name another file, and
 /// the one that changed would go unread.
 pub fn utf8_paths(move out: Vec<u8>) -> str fails { Changes.Error } {
-    if (try std.bytes.validate_utf8(out)) is .Ok(_) { return out.into_str() ?? "" }
     let at = 0
     while at < out.len() {
         let end = std.bytes.find_byte(out, at, out.len(), 0)
         if (try std.bytes.validate_utf8(out[at..end])) is .Err(_) { fail .PathNotUtf8 { shown: escape_ascii(out[at..end]) } }
         at = end + 1
     }
-    fail .PathNotUtf8 { shown: "" }
+    std.text.from_utf8_lossy(out)
 }
 
 /// What git prints for `args`, when every path in it is UTF-8.
@@ -121,24 +120,24 @@ pub fn Changes.add_names(mut changes: Changes, names: str) {
 }
 
 /// Every line changed since the merge base with `reference`: in its commits
-/// alone when `committed`, as a pull request is, or with uncommitted work
-/// and new files too.
-pub fn Changes.since(git: Git, reference: str, committed: bool) -> Changes needs { std.sys.Process } fails { Changes.Error } {
+/// alone when only what's tracked is held, as for a pull request, or with
+/// uncommitted work and new files too.
+pub fn Changes.since(git: Git, reference: str, holds: Project.Holds) -> Changes needs { std.sys.Process } fails { Changes.Error } {
     check_ref(reference) catch { bad => fail .Git { bad } }
     let base = git_text(git, ["merge-base", reference.clone(), "HEAD"])?.trim()
     // A move is a deletion and an addition, and the prefixes are set, since
     // a user's config can change both. No configured filter runs.
     let lines: Vec<str> = ["diff", "-U0", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "--diff-filter=d"]
     let names: Vec<str> = ["diff", "--name-status", "-z"]
-    for option in ["--no-renames", "--relative", "--no-ext-diff", "--no-textconv", base, if committed { "HEAD" } else { "" }] {
-        if !option.is_empty() {
-            lines.push(option.clone())
-            names.push(option.clone())
-        }
+    let both: Vec<str> = ["--no-renames", "--relative", "--no-ext-diff", "--no-textconv", base]
+    if holds == .Tracked { both.push("HEAD") }
+    for option in both {
+        lines.push(option.clone())
+        names.push(option.clone())
     }
     let changes = Changes.from_diff(git_text(git, lines)?)
     changes.add_names(git_paths(git, names)?)
-    if !committed {
+    if holds == .WorkingTree {
         for path in git_paths(git, ["ls-files", "-z", "--others", "--exclude-standard"])?.split("\0") {
             if !path.is_empty() { changes.by_path.insert(path.clone(), .All) }
         }
@@ -231,7 +230,7 @@ priv fn Changes.add_hunk(mut changes: Changes, path: str, start: u32, added: u32
     let end = first.saturating_add(std.num.max(added, 1))
     let lines: Vec<u32> = match changes.by_path.remove(path) {
         .Some(.Lines { lines }) => lines,
-        _ => [],
+        .Some(.All) | .Some(.Deleted) | .None => [],
     }
     for line in first..end { lines.push(line) }
     changes.by_path.insert(path.clone(), .Lines { lines })

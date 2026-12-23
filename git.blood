@@ -104,9 +104,9 @@ priv fn sorted_paths(list: [u8]) -> Vec<str> {
 /// In a git repository, the files git tracks, and those it would add when
 /// `untracked`. None outside a repository. Any other failure is an error,
 /// since without the list an ignored file could be sent.
-pub fn Git.files(git: Git, untracked: bool) -> Option<Vec<str>> needs { std.sys.Process, std.sys.Fs } fails { Git.Error } {
+pub fn Git.files(git: Git, holds: Project.Holds) -> Option<Vec<str>> needs { std.sys.Process, std.sys.Fs } fails { Git.Error } {
     let args: Vec<str> = ["ls-files", "-z", "--cached"]
-    if untracked {
+    if holds == .WorkingTree {
         args.push("--others")
         args.push("--exclude-standard")
     }

@@ -183,7 +183,7 @@ pub fn push_directory(
         let left_out = match contents {
             .Unsendable { reason: .Binary } => !changed || is_binary_format(file),
             .Unsendable { reason: .Ignored } => true,
-            _ => false,
+            .Unsendable { reason: .TooLarge } | .Unsendable { reason: .Excluded { .. } } | .Text => false,
         }
         if left_out { continue }
         out.truncate(named)

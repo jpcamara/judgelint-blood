@@ -779,13 +779,13 @@ pub fn Planner.into_share(move planner: Planner, first: u64) -> Share {
 }
 
 /// Takes files a chunk at a time until none are left, or a task has failed.
-priv fn plan_share(run: Run, files: Candidates, next: std.sync.Atomic<u64>, stopped: std.sync.Atomic<u64>) -> Share
+priv fn plan_share(run: Run, files: Candidates, next: std.sync.Atomic<u64>, stop: std.tasks.CancelSource) -> Share
     needs { std.sys.Fs, std.sys.Process, std.os.Libc }
 {
     let planner = Planner {}
     let chunks: Vec<Chunk> = []
     let failed: Option<PlanFailure> = .None
-    while failed is .None && stopped.load(.Relaxed) == 0 {
+    while failed is .None && !stop.is_cancelled() {
         let from = next.fetch_add(PLAN_CHUNK, .Relaxed)
         if from >= files.paths.len() { break }
         let done = try planner.plan_chunk(run, files, from, std.num.min(from + PLAN_CHUNK, files.paths.len()))
@@ -797,7 +797,7 @@ priv fn plan_share(run: Run, files: Candidates, next: std.sync.Atomic<u64>, stop
         }
         chunks.push(Chunk { first: from, planned: std.mem.replace(mut planner.out, next_out) })
         if done is .Err(failure) {
-            stopped.store(1, .Relaxed)
+            stop.cancel()
             failed = .Some(failure)
         }
     }
@@ -811,8 +811,9 @@ pub fn plan_files(run: Run, files: Candidates, tasks: u64) -> Vec<Share>
     needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.os.Libc }
 {
     let next = std.sync.Atomic.new<u64>(0)
-    let stopped = std.sync.Atomic.new<u64>(0)
-    std.tasks.run_workers<Share>(tasks) { _ => plan_share(run, files, next, stopped) }
+    let stop = std.tasks.CancelSource.new()
+    defer stop.close()
+    std.tasks.run_workers<Share>(tasks) { _ => plan_share(run, files, next, stop) }
 }
 
 /// Adds a chunk's jobs and requests after those the plan has.
@@ -993,11 +994,6 @@ pub fn Planner.plan_examples(mut planner: Planner, run: Run) -> Vec<RuleId>
         planner.plan_state(run, move source, run.groups[rule], [rule], scan, .Some(whole), .Some(expected), false)?
     }
     untested
-}
-
-/// How many requests the plan would send.
-pub fn Plan.request_count(plan: Plan) -> u64 {
-    plan.requests.len()
 }
 
 /// The input tokens the plan's requests are estimated to take.

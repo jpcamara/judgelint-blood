@@ -10,7 +10,7 @@ test "a file that changes or goes after planning is not sent" {
             let rules: std.arena.Arena<RuleId, Rule> = std.arena.Arena.from_vec([test_rule("smell", "")?])
             let models = test_models(config)?
             let cache_path = dir.join("cache.bin")?
-            let cache = Cache.open(.Some(cache_path.clone()))?
+            let cache = Cache.open(cache_path)?
             defer Cache.close(move cache)
             let project = Project.open(Git.from_dir(dir.path()), .WorkingTree)?
             defer Project.close(move project)
@@ -22,7 +22,7 @@ test "a file that changes or goes after planning is not sent" {
                 let paths: Vec<str> = ["app/a.rb"]
                 let none: Option<Changes> = .None
                 assert plan.absorb(plan_files(run, Candidates { paths, changes: none, listed: false }, 1)) is .None
-                assert plan.request_count() == 1
+                assert plan.requests.len() == 1
                 match change {
                     .Some(text) => { write_in(dir.path(), "app/a.rb", text)? },
                     .None => std.sys.Fs.remove(file)?,

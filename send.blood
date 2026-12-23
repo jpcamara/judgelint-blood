@@ -187,7 +187,7 @@ priv fn prepare_lane(sending: Sending, lane: std.sync.Channel<Ready>, first: u64
 priv enum Received {
     Answered
     /// Worth sending again, after a wait.
-    Again { after_ms: u64 }
+    Again { after: std.time.Duration }
     Failed { error: SendError }
 }
 
@@ -206,7 +206,7 @@ priv struct Settlement {
 /// Requests to send again, and how long to wait first.
 priv struct Retry {
     indices: Vec<u64> = []
-    wait_ms: u64 = 0
+    wait: std.time.Duration = std.time.millis(0)
 }
 
 /// What the sending task keeps from window to window.
@@ -278,12 +278,12 @@ priv fn Receiver.open_window(mut receiver: Receiver, run: Run, plan: Plan, from:
 }
 
 /// How long a response asks to wait before the request is sent again.
-priv fn retry_after_ms(response: http.ClientResponse) -> Option<u64> {
+priv fn retry_after(response: http.ClientResponse) -> Option<std.time.Duration> {
     let asked = response.header("retry-after")?
     let parsed: Option<f64> = try std.num.parse_f64(asked.trim())
     let seconds = parsed?
     if !std.f64.is_finite(seconds) { return .None }
-    .Some((std.f64.clamp(seconds, 0.0, 30.0) * 1000.0).to_u64())
+    .Some(std.time.millis((std.f64.clamp(seconds, 0.0, 30.0) * 1000.0).to_i64()))
 }
 
 /// Keeps the answers in a response to the request at `index`: for the
@@ -335,13 +335,13 @@ priv fn Receiver.receive(
             if !RETRY_STATUSES.any({ status => status == response.status }) || attempt > RETRIES {
                 return .Failed { error: .Ask { bad: .Status { label, code: response.status, detail: error_detail(response.bytes()) } } }
             }
-            .Again { after_ms: retry_after_ms(response) ?? (500 << (attempt - 1)) }
+            .Again { after: retry_after(response) ?? std.time.millis((500 << (attempt - 1)).to_i64()) }
         },
         .Err(failure) => {
             if !is_worth_retrying(failure) || attempt > RETRIES {
                 return .Failed { error: .Ask { bad: .Unreachable { label, url: client.shown_url(), cause: failure_text(failure) } } }
             }
-            .Again { after_ms: 1000 << attempt }
+            .Again { after: std.time.seconds((1 << attempt).to_i64()) }
         },
     }
 }
@@ -396,9 +396,9 @@ priv fn Receiver.read_results(
         let index = ready.indices[i]
         match receiver.receive(sending.run, sending.plan, index, results[i], attempt) {
             .Answered => {},
-            .Again { after_ms } => {
+            .Again { after } => {
                 again.indices.push(index)
-                again.wait_ms = std.num.max(again.wait_ms, after_ms)
+                again.wait = std.num.max(again.wait, after)
             },
             .Failed { error } => receiver.fail_at(index, move error),
         }
@@ -423,7 +423,7 @@ priv fn Receiver.send_all(mut receiver: Receiver, sending: Sending, lanes: [std.
         let again = receiver.read_results(sending, ready, http.Client.execute_all(ready.requests, REQUESTS_AT_ONCE), 1)
         let attempt = 2
         while !again.indices.is_empty() {
-            std.time.sleep(std.time.millis(again.wait_ms.to_i64()))
+            std.time.sleep(again.wait)
             let resent = receiver.preparer.prepare(sending, again.indices)
             again = receiver.read_results(sending, resent, http.Client.execute_all(resent.requests, REQUESTS_AT_ONCE), attempt)
             attempt += 1

@@ -22,7 +22,7 @@ pub enum CommandError {
     Output { cause: std.sys.IoError }
     NoSuchFile { missing: Vec<str> }
     UnknownRules { ids: Vec<str> }
-    NoExamples { dir: str }
+    NoExamples { dir: Option<str> }
     Unpriced { requests: u64, models: Vec<str> }
     OverCost { requests: u64, tokens: u64, estimate: f64, most: f64 }
     NotCreated { path: str, cause: std.sys.IoError }
@@ -44,7 +44,7 @@ pub fn CommandError.message(error: CommandError) -> str {
         .Output { cause } => cause.kind.message(),
         .NoSuchFile { missing } => "No such file: ${std.text.join(missing, ", ")}",
         .UnknownRules { ids } => "Unknown rules: ${std.text.join(ids, ", ")}",
-        .NoExamples { dir } => "No rule has examples yet. Add some under $dir/{pass,fail}/",
+        .NoExamples { dir } => "No rule has examples yet. Add some under ${dir.clone() ?? ""}/{pass,fail}/",
         .Unpriced { requests, models } => {
             let named = std.text.join(models, ", ")
             "This run would send $requests requests to $named, which has no price, so max_cost_usd can't be checked. Set its price_per_million in .judgelint.yml, or pass --yes to run it anyway."
@@ -82,12 +82,18 @@ pub fn Session.cost_line(session: Session) needs { std.sys.Stdio } {
     if session.models is .Some(models) { std.sys.Stdio.eprintln(session.err_paint.styled("${session.usage.line()}, $models", .Dim)) }
 }
 
+/// Why the models can't be asked: one has no client, or no cache label.
+priv enum Unasked {
+    NoClient { bad: Client.Error }
+    NoLabel { bad: Client.Error }
+}
+
 /// The models a run asks, or why it can't. What's wrong waits its turn:
-/// a check reads its files before it says so.
+/// a check reads its files before it says so, and plans before it says
+/// a label is missing.
 priv struct Asking {
     priv models: std.arena.Arena<ModelId, Model> = std.arena.Arena.new()
-    priv no_clients: Option<Client.Error> = .None
-    priv no_labels: Option<Client.Error> = .None
+    priv trouble: Option<Unasked> = .None
 }
 
 /// A client for each of the config's models, and its cache label.
@@ -97,7 +103,7 @@ priv fn Asking.new(config: Config) -> Asking needs { std.sys.Env } {
         let made = try Client.new(endpoint.clone())
         match made {
             .Ok(client) => clients.push(client),
-            .Err(bad) => return Asking { no_clients: .Some(bad) },
+            .Err(bad) => return Asking { trouble: .Some(.NoClient { bad }) },
         }
     }
     // Each model's answers are cached on their own, so adding a model asks
@@ -107,7 +113,7 @@ priv fn Asking.new(config: Config) -> Asking needs { std.sys.Env } {
         let labeled = try client.cache_label()
         match labeled {
             .Ok(label) => asking.models.alloc(Model { client, label }),
-            .Err(bad) => return Asking { no_labels: .Some(bad) },
+            .Err(bad) => return Asking { trouble: .Some(.NoLabel { bad }) },
         }
     }
     asking
@@ -115,11 +121,11 @@ priv fn Asking.new(config: Config) -> Asking needs { std.sys.Env } {
 
 /// The cache a run reads, and why it couldn't be opened when it couldn't.
 priv fn open_cache(no_cache: bool) -> (Cache, Option<Cache.Error>) needs { std.sys.Fs } {
-    if no_cache { return (Cache.none(), .None) }
-    let opened = try Cache.open(.Some(CACHE_FILE))
+    if no_cache { return (Cache.new(), .None) }
+    let opened = try Cache.open(CACHE_FILE)
     match move opened {
         .Ok(cache) => (cache, .None),
-        .Err(bad) => (Cache.none(), .Some(bad)),
+        .Err(bad) => (Cache.new(), .Some(bad)),
     }
 }
 
@@ -194,7 +200,7 @@ priv fn check_keys(run: Run, plan: Plan) needs { std.sys.Env } fails { CommandEr
 /// Prices the planned requests and refuses a run over max_cost_usd, or
 /// one it can't price.
 priv fn guard_cost(run: Run, plan: Plan) fails { CommandError } {
-    let requests = plan.request_count()
+    let requests = plan.requests.len()
     let estimate = plan.estimated_cost(run) ?? {
         let models: Vec<str> = [model.client.endpoint.label() for model in run.models.values_view() if model.client.endpoint.price_per_million.is_none()]
         fail .Unpriced { requests, models }
@@ -273,7 +279,7 @@ pub fn Session.check(mut session: Session, limits: Limits) -> u8
     let config = Config.load(project, session.config, session.model, trusted) catch { bad => fail .Config { bad } }
     let rules = discover(project, config.threshold, config.ignore) catch { bad => fail .Rule { bad } }
     let changes: Option<Changes> = if base is .Some(reference) {
-        .Some(Changes.since(git, reference, pull_request) catch { bad => fail .Change { bad } })
+        .Some(Changes.since(git, reference, if pull_request { .Tracked } else { .WorkingTree }) catch { bad => fail .Change { bad } })
     } else {
         .None
     }
@@ -300,12 +306,12 @@ priv fn Session.judge(
     let directories = check_directories(project, rules, limits.paths)?
     directories.retain { dir => !config.ignore.is_match(dir) }
     session.models = .Some(config.label())
-    if asking.no_clients is .Some(bad) { fail .Ask { bad } }
+    if asking.trouble is .Some(.NoClient { bad }) { fail .Ask { bad: bad.clone() } }
     if no_cache is .Some(bad) { fail .Cache { bad } }
     let planner = Planner {}
     planner.plan_directories(run, directories, changes) catch { bad => fail .Plan { bad } }
     let _ = plan.absorb([planner.into_share(candidates.len())])
-    if asking.no_labels is .Some(bad) { fail .Ask { bad } }
+    if asking.trouble is .Some(.NoLabel { bad }) { fail .Ask { bad: bad.clone() } }
     project.clear_tree()
     session.ask(run, mut plan)?
     let files = plan.files + directories.len()
@@ -346,7 +352,7 @@ pub fn Session.test(mut session: Session, ids: [str]) -> u8
     let rules = rules_named(move found, ids)?
     session.models = .Some(config.label())
     let asking = Asking.new(config)
-    if asking.no_clients is .Some(bad) { fail .Ask { bad } }
+    if asking.trouble is .Some(.NoClient { bad }) { fail .Ask { bad: bad.clone() } }
     let (cache, no_cache) = open_cache(session.no_cache)
     defer Cache.close(move cache)
     if no_cache is .Some(bad) { fail .Cache { bad } }
@@ -354,11 +360,11 @@ pub fn Session.test(mut session: Session, ids: [str]) -> u8
     let planner = Planner {}
     let untested = planner.plan_examples(run) catch { bad => fail .Plan { bad } }
     project.clear_tree()
-    if asking.no_labels is .Some(bad) { fail .Ask { bad } }
+    if asking.trouble is .Some(.NoLabel { bad }) { fail .Ask { bad: bad.clone() } }
     let plan = Plan {}
     let _ = plan.absorb([planner.into_share(0)])
     if plan.jobs.is_empty() {
-        fail .NoExamples { dir: if rules.first_id() is .Some(first) { rules[first].examples_dir.clone() } else { "" } }
+        fail .NoExamples { dir: if rules.first_id() is .Some(first) { .Some(rules[first].examples_dir.clone()) } else { .None } }
     }
     if !untested.is_empty() {
         let lacking = std.text.join([rules[id].id.clone() for id in untested], ", ")

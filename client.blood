@@ -50,6 +50,8 @@ priv fn refuse_plain_http(url: str, shown: str) fails { Client.Error } {
 /// One model, ready to be asked.
 pub struct Client {
     endpoint: Endpoint
+    /// Where the model is, as configured.
+    priv base: str
     /// The request body's length without the state or questions.
     priv base_len: u64
     /// Whether the state is in the body: provider_options can replace it.
@@ -59,12 +61,11 @@ pub struct Client {
 /// A client for `endpoint`, which must say where its model is and which it is.
 pub fn Client.new(move endpoint: Endpoint) -> Client fails { Client.Error } {
     let provider = endpoint.provider.clone()
-    let base = endpoint.api_base.clone() ?? ""
-    if base.is_empty() {
-        fail .NeedsSetting { provider, setting: endpoint.needs.clone() ?? "api_base" }
-    }
+    let given = endpoint.api_base.clone().filter { base => !base.is_empty() }
+    let base = given ?? fail .NeedsSetting { provider, setting: endpoint.needs.clone() ?? "api_base" }
     // llama.cpp serves one model and doesn't need its name; nothing else can guess it.
-    if (endpoint.model.clone() ?? "").is_empty() && provider != "llamacpp" { fail .NeedsModel { provider } }
+    let named = endpoint.model is .Some(model) && !model.is_empty()
+    if !named && provider != "llamacpp" { fail .NeedsModel { provider } }
     if !base.contains("$${") { refuse_plain_http(base, base)? }
     let protocol = endpoint.protocol
     let empty = std.bytes.Bytes.new()
@@ -72,7 +73,7 @@ pub fn Client.new(move endpoint: Endpoint) -> Client fails { Client.Error } {
     protocol.push_payload(mut empty, endpoint.model, "\"\"", none, [], endpoint.provider_options)
     let has_state = !endpoint.provider_options.any({ option => option.name == protocol.state_key() })
     let base_len = if has_state { empty.len() - 2 } else { empty.len() }
-    Client { endpoint, base_len, has_state }
+    Client { endpoint, base, base_len, has_state }
 }
 
 /// A conservative token count for code: three bytes a token. `state_len` is
@@ -84,9 +85,9 @@ pub fn Client.tokens(client: Client, state_len: u64) -> u64 {
 /// Fails when the model's key isn't set. Called before the first request, so
 /// a run the cache answers needs no key.
 pub fn Client.check_key(client: Client) needs { std.sys.Env } fails { Client.Error } {
-    let variable = client.endpoint.api_key_env.clone() ?? ""
-    if client.endpoint.auth != .None && !variable.is_empty() && client.endpoint.api_key().is_none() {
-        fail .NoKey { variable, provider: client.endpoint.provider.clone() }
+    if client.endpoint.auth == .None || client.endpoint.api_key().is_some() { return }
+    if client.endpoint.api_key_env is .Some(variable) && !variable.is_empty() {
+        fail .NoKey { variable: variable.clone(), provider: client.endpoint.provider.clone() }
     }
 }
 
@@ -101,12 +102,12 @@ priv fn join_url(base: str, path: str) -> str {
 /// The URL as configured, before a variable is filled in, so errors don't
 /// print what the environment holds.
 pub fn Client.shown_url(client: Client) -> str {
-    join_url(client.endpoint.api_base.clone() ?? "", client.endpoint.path)
+    join_url(client.base, client.endpoint.path)
 }
 
 /// Where requests go, with the environment's variables filled in.
 pub fn Client.url(client: Client) -> str needs { std.sys.Env } fails { Client.Error } {
-    let base = expand_env(client.endpoint.api_base.clone() ?? "") catch { unset => fail .Unset { unset } }
+    let base = expand_env(client.base) catch { unset => fail .Unset { unset } }
     let written = expand_env(client.endpoint.path) catch { unset => fail .Unset { unset } }
     let path = written.replace("{model}", client.endpoint.model.clone() ?? "")
     let url = join_url(base, path)
@@ -167,10 +168,10 @@ pub fn Client.key_header(client: Client) -> Option<ExtraHeader> needs { std.sys.
 pub fn Client.target(client: Client) -> Target needs { std.sys.Env } fails { Client.Error } {
     let label = client.endpoint.label()
     let timeout = http.ClientTimeout {
-        connect_ms: TIMEOUT_SECONDS * 1000,
-        headers_ms: TIMEOUT_SECONDS * 1000,
-        total_ms: 2 * TIMEOUT_SECONDS * 1000,
-        idle_ms: TIMEOUT_SECONDS * 1000,
+        connect_ms: TIMEOUT_MILLIS,
+        headers_ms: TIMEOUT_MILLIS,
+        total_ms: 2 * TIMEOUT_MILLIS,
+        idle_ms: TIMEOUT_MILLIS,
     }
     let request = http.ClientRequest.post(client.url()?).with_timeout(timeout).with_max_response_bytes(MAX_RESPONSE_BYTES)
     if client.key_header() is .Some(header) {

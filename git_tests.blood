@@ -7,16 +7,16 @@ test "lists a repository's files and fails when git does" {
         defer std.test.TempDir.close_quiet(move dir)
         let root = dir.path()
         let git = Git.from_dir(root)
-        assert git.files(true)? is .None
+        assert git.files(.WorkingTree)? is .None
         write_in(root, "a.rb", b"x\n")?
         write_in(root, "ignored.rb", b"x\n")?
         write_in(root, ".gitignore", b"ignored.rb\n")?
         commit_all(root)
         write_in(root, "new.rb", b"x\n")?
-        assert git.files(true)? == .Some([".gitignore", "a.rb", "new.rb"])
-        assert git.files(false)? == .Some([".gitignore", "a.rb"])
+        assert git.files(.WorkingTree)? == .Some([".gitignore", "a.rb", "new.rb"])
+        assert git.files(.Tracked)? == .Some([".gitignore", "a.rb"])
         write_in(root, ".git/index", b"not an index")?
-        let failed = try git.files(true)
+        let failed = try git.files(.WorkingTree)
         assert failed is .Err(bad) && bad.message().contains("git couldn't list the project's files")
     }
 }

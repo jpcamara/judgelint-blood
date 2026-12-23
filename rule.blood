@@ -67,12 +67,13 @@ pub struct InlineExample {
     expected: Expected
     code: str
     line: u64
-    language: str
+    /// The language its fence names.
+    language: Option<str>
 }
 
 /// The file name the model sees.
 pub fn InlineExample.name(example: InlineExample) -> str {
-    if example.language.is_empty() { "example" } else { "example.${example.language}" }
+    if example.language is .Some(language) { "example.$language" } else { "example" }
 }
 
 /// What a rule puts to the model.

@@ -13,7 +13,7 @@ pub const CONFIG_FILE: str = ".judgelint.yml"
 pub const RULES_DIR: str = ".judgelint/rules"
 pub const CACHE_FILE: str = ".judgelint/cache.bin"
 pub const WINDOW_LINES: u64 = 40
-pub const TIMEOUT_SECONDS: u64 = 30
+pub const TIMEOUT_MILLIS: u64 = 30_000
 pub const RETRIES: u64 = 3
 /// Answers this far below the threshold, or less, are uncertain: reported, never failing.
 priv const UNCERTAIN_BAND: f64 = 0.3
@@ -397,7 +397,7 @@ pub fn Endpoint.from_entry(fields: Fields, entry: yaml.NodeId) -> Endpoint needs
             let settings = settings_from_mapping(fields, entry) catch { bad => fail .Yaml { bad } }
             endpoint_from_settings(move settings)?
         },
-        _ => fail .BadEntry,
+        .Doc | .Seq | .Alias => fail .BadEntry,
     }
 }
 

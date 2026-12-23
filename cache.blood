@@ -167,20 +167,19 @@ priv fn Cache.unsaved(move path: Option<str>) -> Cache {
 }
 
 /// A cache that keeps nothing, as under --no-cache.
-pub fn Cache.none() -> Cache {
+pub fn Cache.new() -> Cache {
     Cache.unsaved(.None)
 }
 
-/// The cache kept at `path`. Without a path, under --no-cache, it keeps nothing.
-pub fn Cache.open(move path: Option<str>) -> Cache needs { std.sys.Fs } fails { Cache.Error } {
-    let file = path.clone() ?? return Cache.unsaved(.None)
-    refuse_link(file)?
-    if !(std.sys.Fs.exists(file) ?? false) { return Cache.unsaved(move path) }
-    let store = std.sys.Fs.open(file, .Read) catch { cause => fail .Unreadable { path: file, cause } }
+/// The cache kept in the file at `path`, which needn't be there yet.
+pub fn Cache.open(path: str) -> Cache needs { std.sys.Fs } fails { Cache.Error } {
+    refuse_link(path)?
+    if !(std.sys.Fs.exists(path) ?? false) { return Cache.unsaved(.Some(path.clone())) }
+    let store = std.sys.Fs.open(path, .Read) catch { cause => fail .Unreadable { path: path.clone(), cause } }
     errdefer std.sys.Fs.close_quiet(move store)
-    let indexed = try { index_store(store, std.sys.Fs.size(store)?)? } catch { cause => fail .Unreadable { path: file, cause } }
-    let (index, end) = indexed ?? fail .NotCache { path: file, saving: false }
-    Cache { path, store: .Some(move store), index, end }
+    let indexed = try { index_store(store, std.sys.Fs.size(store)?)? } catch { cause => fail .Unreadable { path: path.clone(), cause } }
+    let (index, end) = indexed ?? fail .NotCache { path: path.clone(), saving: false }
+    Cache { path: .Some(path.clone()), store: .Some(move store), index, end }
 }
 
 /// Whether earlier runs left no answers, so there's nothing to look up.

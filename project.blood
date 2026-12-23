@@ -160,7 +160,7 @@ pub fn Project.open(move git: Git, holds: Project.Holds) -> Project
         errno => fail .NotOpened { root: git.dir.clone(), cause: io_kind_of(errno) },
     }
     errdefer std.os.DirFd.close_quiet(move dir)
-    let listed = git.files(holds == .WorkingTree) catch { bad => fail .Git { bad } }
+    let listed = git.files(holds) catch { bad => fail .Git { bad } }
     let committed: Option<Committed> = .None
     if holds == .Tracked && listed is .Some(_) {
         let changed = changed_since_head(git) catch { bad => fail .Git { bad } }
@@ -175,11 +175,6 @@ pub fn Project.close(move project: Project) needs { std.os.Libc } {
     let Project { dir, tree, .. } = move project
     std.os.DirFd.close_quiet(move dir)
     let _ = std.sync.Mutex.into_inner(move tree)
-}
-
-/// Whether the project is a git repository.
-pub fn Project.is_listed(project: Project) -> bool {
-    project.listed is .Some(_)
 }
 
 /// What `path` names, following links, or none when it names nothing.

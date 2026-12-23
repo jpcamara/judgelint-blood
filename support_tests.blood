@@ -88,7 +88,7 @@ fn test_plan(limits: str, move rules: Vec<Rule>, files: [TestFile]) -> Plan
     let config = test_config(limits)?
     let table: std.arena.Arena<RuleId, Rule> = std.arena.Arena.from_vec(rules)
     let models = test_models(config)?
-    let cache = Cache.open(.None)?
+    let cache = Cache.new()
     defer Cache.close(move cache)
     let project = Project.open(Git.from_dir(dir.path()), .WorkingTree)?
     defer Project.close(move project)

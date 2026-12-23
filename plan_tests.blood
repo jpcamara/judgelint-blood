@@ -16,7 +16,7 @@ test "files with the same shape share their questions" {
         let files = [TestFile { path: "app/a.rb", text: "x\n" }, TestFile { path: "app/b.rb", text: "y\n" }]
         let plan = test_plan("", [test_rule("smell", "")?], files)?
         let jobs = plan.jobs.values_view()
-        assert jobs.len() == 2 && plan.files == 2 && plan.request_count() == 2
+        assert jobs.len() == 2 && plan.files == 2 && plan.requests.len() == 2
         assert set_of(jobs[0]) is .Some(_) && set_of(jobs[0]) == set_of(jobs[1])
         assert plan.sets.len() == 1 && plan.questions.len() == 1
     }
@@ -26,7 +26,7 @@ test "a file over the token budget is skipped before anything is sent" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc, std.tasks.PoolTasks } {
         let files = [TestFile { path: "app/a.rb", text: "x".repeat(400) }]
         let plan = test_plan("    max_state_tokens: 100\n", [test_rule("smell", "")?], files)?
-        assert plan.request_count() == 0
+        assert plan.requests.len() == 0
         assert statuses(plan.jobs.values_view()[0]) == [Status.Skipped]
     }
 }
@@ -43,7 +43,7 @@ test "packs questions by count and tokens" {
         assert plan.estimated_tokens() == tokens && tokens > 0
 
         let tight = test_plan("    max_request_tokens: 120\n", [test_rule("a", "")?, test_rule("b", "")?], files)?
-        assert tight.request_count() > 3
+        assert tight.requests.len() > 3
     }
 }
 
@@ -110,7 +110,7 @@ test "a window no model answered leaves the rule refused unless another breaks i
         let config = test_config("")?
         let rules: std.arena.Arena<RuleId, Rule> = std.arena.Arena.from_vec([test_rule("smell", "")?])
         let models = test_models(config)?
-        let cache = Cache.open(.None)?
+        let cache = Cache.new()
         defer Cache.close(move cache)
         let project = Project.open(Git.from_dir(dir.path()), .WorkingTree)?
         defer Project.close(move project)
@@ -140,7 +140,7 @@ test "a change to a link that is a directory touches it" {
         let rule = test_rule("one-thing", "scope: directory\npaths: [\"app/*\"]")?
         let rules: std.arena.Arena<RuleId, Rule> = std.arena.Arena.from_vec([rule])
         let models = test_models(config)?
-        let cache = Cache.open(.None)?
+        let cache = Cache.new()
         defer Cache.close(move cache)
         let project = Project.open(Git.from_dir(dir.path()), .WorkingTree)?
         defer Project.close(move project)
@@ -168,7 +168,7 @@ test "a directory's state is its files and then the context" {
         let rule = test_rule("one-thing", "scope: directory\npaths: [\"*\"]\ncontext: [\"types.rb\"]")?
         let rules: std.arena.Arena<RuleId, Rule> = std.arena.Arena.from_vec([rule])
         let models = test_models(config)?
-        let cache = Cache.open(.None)?
+        let cache = Cache.new()
         defer Cache.close(move cache)
         let project = Project.open(Git.from_dir(dir.path()), .WorkingTree)?
         defer Project.close(move project)

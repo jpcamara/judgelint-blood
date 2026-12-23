@@ -75,11 +75,6 @@ pub fn Patterns.new(move raw: Vec<str>) -> Patterns fails { BadPattern } {
     Patterns { patterns }
 }
 
-/// Whether there are no patterns.
-pub fn Patterns.is_empty(patterns: Patterns) -> bool {
-    patterns.patterns.is_empty()
-}
-
 /// The patterns as they were written.
 pub fn Patterns.to_raw(patterns: Patterns) -> Vec<str> {
     [p.text.clone() for p in patterns.patterns]

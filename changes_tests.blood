@@ -97,12 +97,12 @@ test "a change since a commit has its lines, its new files and its deletions" {
         write_in(root, "new.rb", b"x\n")?
         std.sys.Fs.remove(std.path.join(root, "gone.rb"))?
         let git = Git.from_dir(root)
-        let changes = Changes.since(git, "main", false)?
+        let changes = Changes.since(git, "main", .WorkingTree)?
         assert changes.paths() == ["a.rb", "gone.rb", "new.rb"]
         assert changed_lines_of(changes, "a.rb") == [3]
         assert changes.get("gone.rb") is .Some(.Deleted)
         assert changes.get("new.rb") is .Some(.All)
         // Only what's committed counts for a pull request.
-        assert Changes.since(git, "main", true)?.paths().is_empty()
+        assert Changes.since(git, "main", .Tracked)?.paths().is_empty()
     }
 }

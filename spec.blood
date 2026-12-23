@@ -124,7 +124,7 @@ priv fn label_of(text: str) -> Option<Expected> {
 priv struct OpenExample {
     code: str
     line: u64
-    language: str
+    language: Option<str>
 }
 
 /// What reading a spec's body has found so far.
@@ -154,7 +154,8 @@ priv fn BulletReader.fence(mut reader: BulletReader, line: str, number: u64) {
         reader.indent = line.len() - opener.len()
         if reader.current.is_some() && reader.label.is_some() && reader.indent > 0 {
             let info = opener.trim_bytes({ b => b == '`' }).trim()
-            let language = info[..info.skip_bytes(0, { b => !std.text.is_ascii_space(b) })].clone()
+            let word = info[..info.skip_bytes(0, { b => !std.text.is_ascii_space(b) })]
+            let language: Option<str> = if word.is_empty() { .None } else { .Some(word.clone()) }
             reader.example = .Some(OpenExample { code: "", line: number + 1, language })
         }
     }
@@ -245,8 +246,8 @@ pub fn unmarked(text: str) -> str {
 
 /// The bold lead, or the first sentence: what judgelint prints for a finding.
 pub fn lead(text: str) -> str {
-    let close = if text.starts_with("**") { text.find_from("**", 3) ?? 0 } else { 0 }
-    let sentence = if close > 0 { text[2..close].clone() } else { unmarked(text) }
+    let close: Option<u64> = if text.starts_with("**") { try text.find_from("**", 3) } else { .None }
+    let sentence = if close is .Some(end) { text[2..end].clone() } else { unmarked(text) }
     let end = sentence.len()
     for at in 0..sentence.len() {
         let stops = sentence.byte(at) == '.' || sentence.byte(at) == '!' || sentence.byte(at) == '?' || sentence.byte(at) == ':'
