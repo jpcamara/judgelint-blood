@@ -20,7 +20,9 @@
 # refusal, a request for each file, or none. Then hyperfine times them, a
 # few runs of one and a few of the other in turn, so drift in the machine
 # falls on both. Each run's wall, user and system time and peak resident
-# size are kept. `--git` makes the plan, cold and warm projects git
+# size are kept. The report gives the mean, standard deviation, median and
+# minimum of the wall time, and how many standard errors apart the two
+# means are. `--git` makes the plan, cold and warm projects git
 # repositories, where the files come from `git ls-files`.
 #
 # Needs hyperfine 2, rustc (for the mock) and git.
@@ -39,7 +41,7 @@ Case = Struct.new(:name, :project, :files, :git, :args, :cost_limit, :cache, :sa
 def cases(git)
   [
     Case.new(name: "plan", project: "plan", files: 50_000, git: git, args: %w[--no-cache], cost_limit: true,
-             cache: :none, says: "over max_cost_usd", runs: 21),
+             cache: :none, says: "over max_cost_usd", runs: 42),
     Case.new(name: "cold", project: "many", files: 5_000, git: git, args: %w[--yes --format json],
              cache: :absent, says: "5000 requests", runs: 21),
     Case.new(name: "warm", project: "many", files: 5_000, git: git, args: %w[--yes --format json],
@@ -111,13 +113,14 @@ end
 
 def mean(values) = values.sum / values.size
 def spread(values) = Math.sqrt(values.sum { |v| (v - mean(values))**2 } / (values.size - 1))
+def median(values) = values.sort.then { |s| (s[(s.size - 1) / 2] + s[s.size / 2]) / 2 }
 
 # What a binary's runs came to.
 def summary(runs, status)
   abort "a run exited #{runs.map { |r| r['exit_code'] }.uniq} instead of #{status}" unless runs.all? { |r| r["exit_code"] == status }
   wall = runs.map { |r| r.dig("time_wall_clock", "value") * 1000 }
   {
-    runs: runs.size, mean_ms: mean(wall), stddev_ms: spread(wall), min_ms: wall.min,
+    runs: runs.size, mean_ms: mean(wall), stddev_ms: spread(wall), median_ms: median(wall), min_ms: wall.min,
     user_ms: mean(runs.map { |r| r.dig("time_user", "value") * 1000 }),
     system_ms: mean(runs.map { |r| r.dig("time_system", "value") * 1000 }),
     peak_mb: runs.map { |r| r.dig("memory_peak_resident", "value") }.max / 1_048_576.0
@@ -135,8 +138,15 @@ def time(kase, dir, binaries, status)
 end
 
 def row(name, s)
-  format("| %-5s | %8.1f ± %-5.1f | %8.1f | %8.1f | %8.1f | %7.1f |", name, s[:mean_ms], s[:stddev_ms], s[:min_ms],
-         s[:user_ms], s[:system_ms], s[:peak_mb])
+  format("| %-5s | %8.1f ± %-5.1f | %11.1f | %8.1f | %9.1f | %8.1f | %7.1f |", name, s[:mean_ms], s[:stddev_ms],
+         s[:median_ms], s[:min_ms], s[:user_ms], s[:system_ms], s[:peak_mb])
+end
+
+# How many standard errors apart the two means are: the noise the
+# difference has to clear.
+def errors_apart(rust, blood)
+  error = Math.sqrt(rust[:stddev_ms]**2 / rust[:runs] + blood[:stddev_ms]**2 / blood[:runs])
+  (rust[:mean_ms] - blood[:mean_ms]) / error
 end
 
 options = { git: false }
@@ -166,10 +176,11 @@ begin
     smaller = (1 - found["blood"][:peak_mb] / found["rust"][:peak_mb]) * 100
     puts "#{kase.name}: #{kase.files} files#{kase.git ? ' in git' : ''}, `#{['judgelint', *kase.args].join(' ')}`, " \
          "#{found['rust'][:runs]} runs each, output the same (exit #{status})"
-    puts "|       | mean ± σ (ms)    | min (ms) | user (ms) | sys (ms) | peak MB |"
-    puts "|-------|------------------|----------|-----------|----------|---------|"
+    puts "|       | mean ± σ (ms)    | median (ms) | min (ms) | user (ms) | sys (ms) | peak MB |"
+    puts "|-------|------------------|-------------|----------|-----------|----------|---------|"
     found.each { |name, s| puts row(name, s) }
-    puts format("blood: %.1f%% less time, %.1f%% less memory", faster, smaller), ""
+    puts format("blood: %.1f%% less time, %.1f standard errors apart; %.1f%% less memory", faster,
+                errors_apart(found["rust"], found["blood"]), smaller), ""
   end
 ensure
   Process.kill("TERM", pid)
