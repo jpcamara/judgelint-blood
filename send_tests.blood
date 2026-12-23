@@ -36,3 +36,94 @@ test "a file that changes or goes after planning is not sent" {
         }
     }
 }
+
+/// A request that failed with `kind` before any response.
+priv fn failed_with(move kind: http.RequestError) -> Result<http.ClientResponse, http.ClientError> {
+    .Err(.Request { method: .Post, url: "http://127.0.0.1:1/", kind })
+}
+
+/// A response with `status` and nothing else.
+priv fn answered_with(status: u16) -> Result<http.ClientResponse, http.ClientError> {
+    .Ok(http.ClientResponse { status })
+}
+
+test "a status worth another try is sent again after half a second, then twice as long, three times" {
+    provide { std.sys.Env.Test } {
+        let client = test_models(test_config("")?)?[ModelId.of(0)].client
+        for status in RETRY_STATUSES {
+            for attempt in 1..=3 {
+                let wait = try retry_wait(client, answered_with(status), attempt)
+                assert wait is .Ok(after) && after == std.time.millis((500 << (attempt - 1)).to_i64())
+            }
+            assert (try retry_wait(client, answered_with(status), 4)) is .Err(.Ask { bad: .Status { code, .. } }) && code == status
+        }
+        let final: Vec<u16> = [400, 401, 404, 501]
+        for status in final {
+            assert (try retry_wait(client, answered_with(status), 1)) is .Err(.Ask { bad: .Status { code, .. } }) && code == status
+        }
+    }
+}
+
+test "a response that says how long to wait is obeyed, up to thirty seconds" {
+    provide { std.sys.Env.Test } {
+        let client = test_models(test_config("")?)?[ModelId.of(0)].client
+        let asked: Vec<(str, i64)> = [("7", 7000), ("0", 0), ("0.25", 250), ("900", 30000), ("-1", 0)]
+        for (value, millis) in asked {
+            let headers = http.ClientHeaders.new()
+            headers.set("Retry-After", value)?
+            let limited: Result<http.ClientResponse, http.ClientError> = .Ok(http.ClientResponse { status: 429, headers })
+            assert (try retry_wait(client, limited, 1)) is .Ok(after) && after == std.time.millis(millis)
+        }
+        let headers = http.ClientHeaders.new()
+        headers.set("Retry-After", "soon")?
+        let limited: Result<http.ClientResponse, http.ClientError> = .Ok(http.ClientResponse { status: 429, headers })
+        assert (try retry_wait(client, limited, 2)) is .Ok(after) && after == std.time.millis(1000)
+    }
+}
+
+test "a request with no response is sent again after two seconds, four and eight, unless it couldn't connect" {
+    provide { std.sys.Env.Test } {
+        let client = test_models(test_config("")?)?[ModelId.of(0)].client
+        for attempt in 1..=3 {
+            let dropped = try retry_wait(client, failed_with(.Transport { detail: "reset" }), attempt)
+            assert dropped is .Ok(after) && after == std.time.seconds((1 << attempt).to_i64())
+            let stalled = try retry_wait(client, failed_with(.Timeout { phase: .Connect }), attempt)
+            assert stalled is .Ok(after) && after == std.time.seconds((1 << attempt).to_i64())
+        }
+        assert (try retry_wait(client, failed_with(.Transport { detail: "reset" }), 4)) is .Err(.Ask { bad: .Unreachable { .. } })
+        let closed = failed_with(.Connect { detail: "Connection refused" })
+        assert (try retry_wait(client, closed, 1)) is .Err(.Ask { bad: .Unreachable { .. } })
+    }
+}
+
+test "nothing listening fails the run once, at once, and nothing is cached" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.os.Libc, std.tasks.PoolTasks } {
+        provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty } {
+            let dir = std.test.TempDir.with_prefix("judgelint")?
+            defer std.test.TempDir.close_quiet(move dir)
+            let config = test_config("")?
+            let rules: std.arena.Arena<RuleId, Rule> = std.arena.Arena.from_vec([test_rule("smell", "")?])
+            let models = test_models(config)?
+            let cache_path = dir.join("cache.bin")?
+            let cache = Cache.open(cache_path)?
+            defer Cache.close(move cache)
+            let project = Project.open(Git.from_dir(dir.path()), .WorkingTree)?
+            defer Project.close(move project)
+            let run = Run.new(project, config, rules, models, cache)
+            let paths: Vec<str> = ["app/f${i}.rb" for i in 0..40]
+            for path in paths { write_in(dir.path(), path, "x\n")? }
+            let plan = Plan {}
+            let none: Option<Changes> = .None
+            assert plan.absorb(plan_files(run, Candidates { paths, changes: none, listed: false }, 1)) is .None
+            assert plan.requests.len() == 40
+            let usage = Usage {}
+            let started = std.sys.Clock.now()
+            let sent = try send(run, mut plan, mut usage)
+            assert sent is .Err(.Ask { bad: .Unreachable { .. } })
+            // Sent again, it would have waited two seconds first.
+            assert std.sys.Clock.now() - started < 1_000_000_000
+            assert usage.requests == 0
+            assert !(std.sys.Fs.exists(cache_path) ?? false)
+        }
+    }
+}

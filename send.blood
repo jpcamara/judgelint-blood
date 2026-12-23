@@ -436,33 +436,43 @@ priv fn Sender.keep(mut sender: Sender, run: Run, plan: Plan, index: u64, body: 
     sender.settled.push(Settlement { job: request.job, verdicts })
 }
 
+/// How long to wait before a request that got `result`, and no answers, on
+/// its `attempt`th try is sent again. Fails when it isn't to be. Nothing
+/// listening isn't going to change in a few seconds; a dropped or stalled
+/// connection might.
+priv fn retry_wait(client: Client, result: Result<http.ClientResponse, http.ClientError>, attempt: u64) -> std.time.Duration
+    fails { SendError }
+{
+    let label = client.endpoint.label()
+    match result {
+        .Ok(response) => {
+            if !RETRY_STATUSES.any({ status => status == response.status }) || attempt > RETRIES {
+                fail .Ask { bad: .Status { label, code: response.status, detail: error_detail(response.bytes()) } }
+            }
+            retry_after(response) ?? std.time.millis((500 << (attempt - 1)).to_i64())
+        },
+        .Err(failure) => {
+            if !is_worth_retrying(failure) || attempt > RETRIES {
+                fail .Ask { bad: .Unreachable { label, url: client.shown_url(), cause: failure_text(failure) } }
+            }
+            std.time.seconds((1 << attempt).to_i64())
+        },
+    }
+}
+
 /// Reads what came back for the request at `index`, sent `attempt` times.
-/// Nothing listening isn't going to change in a few seconds; a dropped or
-/// stalled connection might.
 priv fn Sender.receive(
     mut sender: Sender, run: Run, plan: Plan, index: u64, result: Result<http.ClientResponse, http.ClientError>, attempt: u64,
 ) -> Received
     needs { std.sys.Fs }
 {
-    let client = run.models[plan.requests[index].model].client
-    let label = client.endpoint.label()
-    match result {
-        .Ok(response) => {
-            if response.is_ok() {
-                let kept = try sender.keep(run, plan, index, response.bytes())
-                return if kept is .Err(error) { .Failed { error } } else { .Answered }
-            }
-            if !RETRY_STATUSES.any({ status => status == response.status }) || attempt > RETRIES {
-                return .Failed { error: .Ask { bad: .Status { label, code: response.status, detail: error_detail(response.bytes()) } } }
-            }
-            .Again { after: retry_after(response) ?? std.time.millis((500 << (attempt - 1)).to_i64()) }
-        },
-        .Err(failure) => {
-            if !is_worth_retrying(failure) || attempt > RETRIES {
-                return .Failed { error: .Ask { bad: .Unreachable { label, url: client.shown_url(), cause: failure_text(failure) } } }
-            }
-            .Again { after: std.time.seconds((1 << attempt).to_i64()) }
-        },
+    if result is .Ok(response) && response.is_ok() {
+        let kept = try sender.keep(run, plan, index, response.bytes())
+        return if kept is .Err(error) { .Failed { error } } else { .Answered }
+    }
+    match (try retry_wait(run.models[plan.requests[index].model].client, result, attempt)) {
+        .Ok(after) => .Again { after },
+        .Err(error) => .Failed { error },
     }
 }
 
