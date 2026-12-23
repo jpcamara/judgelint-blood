@@ -47,7 +47,8 @@ pub fn CacheError.message(error: CacheError) -> str {
     }
 }
 
-/// The answers of earlier runs, and those this run adds.
+/// The answers of earlier runs, as the cache file held them when the run
+/// began. Nothing changes it, so every task can read it.
 pub linear struct Cache {
     /// Where answers are kept. Without one, under --no-cache, nothing is.
     priv path: Option<str>
@@ -61,8 +62,11 @@ pub linear struct Cache {
     /// Where the last whole record ended when the file was indexed, or 0 when
     /// it was new or empty.
     priv end: u64
-    /// Records put since they were last written out.
-    priv pending: std.bytes.Bytes
+}
+
+/// The answers a run adds, until they're written to the cache file.
+pub struct Cache.Additions {
+    priv records: std.bytes.Bytes = std.bytes.Bytes.new()
 }
 
 /// The key an answer is stored under.
@@ -141,7 +145,7 @@ priv fn read_store(store: std.os.Fd, path: str) -> Vec<u8> needs { std.sys.Fs } 
 
 /// A cache with no file behind it yet.
 priv fn Cache.unsaved(move path: Option<str>) -> Cache {
-    Cache { path, store: .None, bytes: [], slots: [], end: 0, pending: std.bytes.Bytes.new() }
+    Cache { path, store: .None, bytes: [], slots: [], end: 0 }
 }
 
 /// The cache kept at `path`. Without a path, under --no-cache, it keeps nothing.
@@ -154,7 +158,7 @@ pub fn Cache.open(move path: Option<str>) -> Cache needs { std.sys.Fs } fails { 
     let bytes = read_store(store, file)?
     if !bytes.is_empty() && !std.bytes.starts_with(bytes, CACHE_HEADER) { fail .NotCache { path: file, saving: false } }
     let (slots, end) = index_records(bytes)
-    Cache { path, store: .Some(move store), bytes, slots, end, pending: std.bytes.Bytes.new() }
+    Cache { path, store: .Some(move store), bytes, slots, end }
 }
 
 /// Whether earlier runs left no answers, so there's nothing to look up.
@@ -180,14 +184,17 @@ pub fn Cache.get_into(cache: Cache, key: [u8], mut values: Vec<f64>) -> bool {
     false
 }
 
-/// Stores `values` under `key`, to be written out with the next full batch
+/// Adds `values` under `key`, to be written out with the next full batch
 /// or at `flush`.
-pub fn Cache.put(mut cache: Cache, key: [u8], values: [f64]) needs { std.sys.Fs } fails { CacheError } {
+pub fn Cache.put(cache: Cache, mut added: Cache.Additions, key: [u8], values: [f64])
+    needs { std.sys.Fs }
+    fails { CacheError }
+{
     if cache.path.is_none() { return }
-    cache.pending.push_bytes(key)
-    cache.pending.push_u32_le(values.len.to_u32())
-    for value in values { cache.pending.push_u64_le(value.to_bits()) }
-    if cache.pending.len() >= PENDING_BYTES { cache.flush()? }
+    added.records.push_bytes(key)
+    added.records.push_u32_le(values.len.to_u32())
+    for value in values { added.records.push_u64_le(value.to_bits()) }
+    if added.records.len() >= PENDING_BYTES { cache.flush(mut added)? }
 }
 
 /// Where the last whole record in the file open as `file` ends, reading on
@@ -209,11 +216,14 @@ priv fn whole_records_end(file: std.os.Fd, from: u64, length: u64) -> Option<u64
     .Some(start + at - CACHE_HEADER.len())
 }
 
-/// Appends the pending records to the cache file open as `file`. Another run
+/// Appends the added records to the cache file open as `file`. Another run
 /// can be appending to the same file, so it's locked while this run's go
 /// after whatever whole records are there; only a record cut short by a
 /// killed run is dropped.
-priv fn Cache.append(mut cache: Cache, file: std.os.Fd, path: str) needs { std.sys.Fs } fails { CacheError } {
+priv fn Cache.append(cache: Cache, mut added: Cache.Additions, file: std.os.Fd, path: str)
+    needs { std.sys.Fs }
+    fails { CacheError }
+{
     std.sys.Fs.lock(file, .Exclusive) catch { cause => fail .Unsaved { cause } }
     // The file indexed when the run began, or one made since: never another
     // put in its place.
@@ -233,17 +243,17 @@ priv fn Cache.append(mut cache: Cache, file: std.os.Fd, path: str) needs { std.s
             std.sys.Fs.write_at(file, 0, CACHE_HEADER)?
             end = CACHE_HEADER.len()
         }
-        std.sys.Fs.write_at(file, end, cache.pending)?
+        std.sys.Fs.write_at(file, end, added.records)?
     } catch {
         cause => fail .Unsaved { cause },
     }
-    cache.pending.clear()
+    added.records.clear()
 }
 
-/// Writes out the answers put so far.
-pub fn Cache.flush(mut cache: Cache) needs { std.sys.Fs } fails { CacheError } {
+/// Writes out the answers added so far.
+pub fn Cache.flush(cache: Cache, mut added: Cache.Additions) needs { std.sys.Fs } fails { CacheError } {
     let path = cache.path.clone() ?? return
-    if cache.pending.is_empty() { return }
+    if added.records.is_empty() { return }
     let dir = std.path.parent(path) ?? ""
     if !dir.is_empty() {
         std.sys.Fs.make_dir_all(dir) catch { cause => fail .Unsaved { cause } }
@@ -253,10 +263,10 @@ pub fn Cache.flush(mut cache: Cache) needs { std.sys.Fs } fails { CacheError } {
         cause => fail .Unsaved { cause },
     }
     defer std.sys.Fs.close_quiet(move file)
-    cache.append(file, path)?
+    cache.append(mut added, file, path)?
 }
 
-/// Lets go of the file. Answers not yet flushed are dropped.
+/// Lets go of the file.
 pub fn Cache.close(move cache: Cache) needs { std.sys.Fs } {
     let Cache { store, .. } = move cache
     if move store is .Some(file) { std.sys.Fs.close_quiet(move file) }

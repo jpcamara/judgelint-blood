@@ -43,6 +43,7 @@ pub struct Run {
     config: view Config
     rules: view std.arena.Arena<RuleId, Rule>
     models: view std.arena.Arena<ModelId, Model>
+    /// The answers of earlier runs.
     cache: view Cache
     /// For each rule, the first rule that reads the same context files and
     /// prose. Rules that read different ones can't share a request.
@@ -245,20 +246,79 @@ priv fn Subject.questions(subject: Subject, rule: Rule, ranges: [Lines]) -> Vec<
     asked
 }
 
-/// One task's planning: its scratch, the contexts it has read, and the
-/// questions it has made. Each task has its own, so no lock is on the path
-/// every file takes; the sets are few.
-pub struct Planner {
+/// The states a task writes: its buffers, and the contexts it has read.
+pub struct States {
     /// The file being read.
     priv text: std.bytes.Bytes = std.bytes.Bytes.new()
     /// The state's JSON.
-    priv state: std.bytes.Bytes = std.bytes.Bytes.new()
+    json: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv contexts: std.arena.Arena<RuleId, Option<Context>> = std.arena.Arena.new()
+}
+
+/// Reads a group's context the first time a source needs it, and starts
+/// the state of a source in the group, up to its text.
+priv fn States.open(mut states: States, run: Run, group: RuleId)
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc }
+    fails { PlanError }
+{
+    states.contexts.ensure_for(group, .None)
+    if states.contexts[group] is .None { states.contexts.set_at(group, .Some(Context.read(run, group)?)) }
+    states.json.clear()
+    if states.contexts[group] is .Some(context) { states.json.push_bytes(context.head) }
+}
+
+/// Ends the state, and returns its SHA-256 and its JSON length in each protocol.
+priv fn States.close(mut states: States, run: Run, group: RuleId) -> ([u8; 32], [u64; 2]) {
+    let has_prose = false
+    if states.contexts[group] is .Some(context) {
+        states.json.push_bytes(context.tail)
+        has_prose = context.has_prose
+    }
+    let len = states.json.len()
+    // Decisions sends a structured state as its JSON text.
+    let as_text = if run.decisions && has_prose {
+        2 + len + std.bytes.count_byte(states.json, '"') + std.bytes.count_byte(states.json, '\\')
+    } else {
+        len
+    }
+    (std.crypto.sha256(states.json), [len, as_text])
+}
+
+/// Appends a directory's files to the state, as `push_directory` does.
+priv fn States.push_directory(mut states: States, run: Run, source: Source, changed: bool, mut scan: Scan) -> Option<Vec<str>>
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc }
+    fails { PlanError }
+{
+    push_directory(run.project, source, changed, mut states.json, mut scan, mut states.text) catch { bad => fail .Project { bad } }
+}
+
+/// Writes a waiting job's state again, from its source as it is now, and
+/// says whether it's the state that was planned: a file that changed since
+/// would be cached under the wrong contents.
+pub fn States.rewrite(mut states: States, run: Run, ask: Ask) -> bool needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
+    let written = try {
+        states.open(run, ask.group)?
+        ask.source.push_again(run.project, mut states.json, mut states.text) catch { bad => fail PlanError.Project { bad } }
+    }
+    let (digest, _) = states.close(run, ask.group)
+    written is .Ok(_) && digest == ask.state_digest
+}
+
+/// Whether the state being sent wraps a spec's prose.
+pub fn States.has_prose(states: States, group: RuleId) -> bool {
+    states.contexts[group] is .Some(context) && context.has_prose
+}
+
+/// One task's planning: its scratch and the questions it has made. Each
+/// task has its own, so no lock is on the path every file takes; the sets
+/// are few.
+pub struct Planner {
+    priv states: States = States {}
     priv values: Vec<f64> = []
     /// Each model's cached answers to the job being packed.
     priv answers: Vec<Answers> = []
     /// The rules that govern the file being planned.
     priv governing: Vec<RuleId> = []
-    priv contexts: std.arena.Arena<RuleId, Option<Context>> = std.arena.Arena.new()
     questions: std.arena.Arena<QuestionId, Question> = std.arena.Arena.new()
     sets: std.arena.Arena<SetId, QuestionSet> = std.arena.Arena.new()
     /// One rule's questions about a shape of file.
@@ -266,38 +326,6 @@ pub struct Planner {
     /// The set of several rules' questions about a shape of file.
     priv together: std.Map<str, SetId> = std.Map.new()
     out: Planned = Planned {}
-}
-
-/// Reads a group's context the first time a source needs it.
-priv fn Planner.need_context(mut planner: Planner, run: Run, group: RuleId)
-    needs { std.sys.Fs, std.sys.Process, std.os.Libc }
-    fails { PlanError }
-{
-    planner.contexts.ensure_for(group, .None)
-    if planner.contexts[group] is .None { planner.contexts.set_at(group, .Some(Context.read(run, group)?)) }
-}
-
-/// Starts the state of a source in `group`, up to its text.
-priv fn Planner.open_state(mut planner: Planner, group: RuleId) {
-    planner.state.clear()
-    if planner.contexts[group] is .Some(context) { planner.state.push_bytes(context.head) }
-}
-
-/// Ends the state, and returns its SHA-256 and its JSON length in each protocol.
-priv fn Planner.close_state(mut planner: Planner, run: Run, group: RuleId) -> ([u8; 32], [u64; 2]) {
-    let has_prose = false
-    if planner.contexts[group] is .Some(context) {
-        planner.state.push_bytes(context.tail)
-        has_prose = context.has_prose
-    }
-    let len = planner.state.len()
-    // Decisions sends a structured state as its JSON text.
-    let as_text = if run.decisions && has_prose {
-        2 + len + std.bytes.count_byte(planner.state, '"') + std.bytes.count_byte(planner.state, '\\')
-    } else {
-        len
-    }
-    (std.crypto.sha256(planner.state), [len, as_text])
 }
 
 /// The set of the questions `ruled` rules ask of a subject, each rule's
@@ -334,23 +362,21 @@ priv enum Packed {
     TooLarge
 }
 
-/// A model's cached answers to a job's questions, and the places of the
-/// questions it has none for, added to `pending`.
-priv fn cached_answers(
-    run: Run, model: Model, questions: std.arena.Arena<QuestionId, Question>, set: QuestionSet, state: Option<str>,
-    mut answers: Answers, mut values: Vec<f64>, mut pending: Vec<u32>,
-) {
-    answers.clear()
-    for i in 0..set.questions.len() {
-        let question = questions[set.questions[i]]
+/// Finds a model's cached answers to a job's questions, and adds the
+/// places of the questions it has none for to those to ask.
+priv fn Planner.look_up(mut planner: Planner, run: Run, id: ModelId, set: SetId, state: Option<str>) {
+    let slot = id.index.to_u64()
+    planner.answers[slot].clear()
+    for i in 0..planner.sets[set].questions.len() {
+        let question = planner.questions[planner.sets[set].questions[i]]
         let hit = state is .Some(digest)
-            && run.cache.get_into(Cache.key(question.digest, digest, model.label), mut values)
-            && question.is_answered_by(values)
+            && run.cache.get_into(Cache.key(question.digest, digest, run.models[id].label), mut planner.values)
+            && question.is_answered_by(planner.values)
         if hit {
-            answers.push(.Some(values))
+            planner.answers[slot].push(.Some(planner.values))
         } else {
-            answers.push(.None)
-            pending.push(i.to_u32())
+            planner.answers[slot].push(.None)
+            planner.out.asked.push(i.to_u32())
         }
     }
 }
@@ -394,10 +420,7 @@ priv fn Planner.pack(mut planner: Planner, run: Run, set: SetId, digest: [u8; 32
     for id in run.models.ids() {
         let model = run.models[id]
         let from = planner.out.asked.len()
-        cached_answers(
-            run, model, planner.questions, planner.sets[set], state,
-            mut planner.answers[id.index.to_u64()], mut planner.values, mut planner.out.asked,
-        )
+        planner.look_up(run, id, set, state)
         if planner.out.asked.len() == from { continue }
         let base = model.client.tokens(state_len[model.client.endpoint.protocol.slot()])
         if !pack_pending(id, model.client.endpoint, base, planner.questions, planner.sets[set], from, mut planner.out) {
@@ -415,7 +438,7 @@ priv fn Planner.plan_state(
     mut planner: Planner, run: Run, move source: Source, group: RuleId, members: [RuleId], scan: Scan,
     lines: Option<view Changed>, expected: Option<Expected>, unjudgeable: bool,
 ) {
-    let (state_digest, state_len) = planner.close_state(run, group)
+    let (state_digest, state_len) = planner.states.close(run, group)
     let ruled: Vec<RuleId> = []
     let ranges: Vec<Vec<Lines>> = []
     for id in members {
@@ -467,10 +490,9 @@ priv fn Planner.plan_text(mut planner: Planner, run: Run, path: str, lines: Opti
     let members: Vec<RuleId> = []
     while !left.is_empty() {
         let group = take_group(run, mut left, mut members)
-        planner.need_context(run, group)?
-        planner.open_state(group)
+        planner.states.open(run, group)?
         let scan = Scan {}
-        push_file(mut planner.state, path, planner.text, mut scan)
+        push_file(mut planner.states.json, path, planner.states.text, mut scan)
         let source = Source { path: path.clone(), shown_as: .None, origin: .File }
         planner.plan_state(run, move source, group, members, scan, lines, .None, false)
     }
@@ -487,7 +509,7 @@ priv fn Planner.skip_file(mut planner: Planner, run: Run, path: str)
     let members: Vec<RuleId> = []
     while !left.is_empty() {
         let group = take_group(run, mut left, mut members)
-        planner.need_context(run, group)?
+        planner.states.open(run, group)?
         planner.out.jobs.push(.Settled { verdicts: skipped_verdicts(members, path, .None) })
     }
     planner.governing = left
@@ -569,9 +591,9 @@ priv fn Planner.plan_file(mut planner: Planner, run: Run, files: Candidates, at:
 {
     let path = files.paths[at]
     let read = if dir is .Some(open) {
-        try run.project.read_from_into(open, path, mut planner.text)
+        try run.project.read_from_into(open, path, mut planner.states.text)
     } else {
-        try run.project.read_into(path, mut planner.text)
+        try run.project.read_into(path, mut planner.states.text)
     }
     let gone = files.listed && !(read is .Ok(.Text)) && !run.project.is_file(path)
     if gone { return }
@@ -753,13 +775,10 @@ pub fn Planner.plan_directories(mut planner: Planner, run: Run, directories: [st
         let left: Vec<RuleId> = [id for id in run.rules.ids() if run.rules[id].scope == .Directory && run.rules[id].applies_to(dir)]
         while !left.is_empty() {
             let group = take_group(run, mut left, mut members)
-            planner.need_context(run, group)?
-            planner.open_state(group)
+            planner.states.open(run, group)?
             let source = Source { path: dir.clone(), shown_as: .None, origin: .File }
             let scan = Scan {}
-            let files = push_directory(run.project, source, changed is .Some(_), mut planner.state, mut scan, mut planner.text) catch {
-                bad => fail .Project { bad },
-            }
+            let files = planner.states.push_directory(run, source, changed is .Some(_), mut scan)?
             let unjudgeable = files is .None
             source.origin = .Directory { files: files ?? [] }
             planner.plan_state(run, move source, group, members, scan, .Some(whole), .None, unjudgeable)

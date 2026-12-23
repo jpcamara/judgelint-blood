@@ -576,6 +576,16 @@ pub fn Project.read_text_into(project: Project, path: str, mut into: std.bytes.B
     if project.read_into(path, mut into)? is .Unsendable { reason } { fail .NotSendable { why: reason.why(path) } }
 }
 
+/// The text of a file that must be sendable.
+pub fn Project.read_text(project: Project, path: str) -> str
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc }
+    fails { ProjectError }
+{
+    let text = std.bytes.Bytes.new()
+    project.read_text_into(path, mut text)?
+    text.into_str_lossy()
+}
+
 /// A config file's text: it must be a regular file, and small.
 priv fn config_text(path: str, fd: std.os.Fd) -> str needs { std.os.Libc } fails { ProjectError } {
     let bytes = std.bytes.Bytes.new()
