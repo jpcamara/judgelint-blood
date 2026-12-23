@@ -466,6 +466,9 @@ add("a wrapped answer", [], -> { config; rule("smell"); write("app/bad.rb", "SME
 )]])
 add("nothing listening", [], -> { smelly; config(model: { "api_base" => "http://127.0.0.1:1" }) },
     wording: "Couldn't reach typesafe:jev-latest at http://127.0.0.1:1/v1/systemone: ")
+# Neither reads past four megabytes of an answer, nor asks for it again.
+add("an answer too long to read", [], SMELLY, responses: [[200, "{\"answers\": \"#{'x' * (4 * 1024 * 1024)}\"}"]],
+    wording: "Couldn't reach typesafe:jev-latest at ")
 
 # The cache.
 add("cold then warm", ["-f", "json"], FULL, cache: true, steps: [[["-f", "json"], nil], [["-f", "text"], nil]])
