@@ -1,0 +1,84 @@
+/// What the model is shown: one file, or every file in a directory, with each
+/// line numbered so a question can point at a range, followed by any context
+/// files the rule names, which are there to read and never judged.
+///
+/// A judgehint is a comment (#, //, --, /*, <!--, or ;) starting with
+/// `judgehint:` that says why the code is the way it is. The model weighs it
+/// for the window it falls in, or for the whole directory.
+///
+/// The state is written once, already escaped as the inside of a JSON
+/// string, so what is hashed when a run is planned is byte for byte what is
+/// sent.
+namespace judgelint
+
+/// What counting a source's lines finds.
+pub struct Scan {
+    line_count: u64 = 0
+    /// The lines with a judgehint.
+    hints: Vec<u64> = []
+}
+
+priv const HINT: str = "judgehint:"
+priv const COMMENT_OPENERS: [str; 6] = ["#", "//", "--", "/*", "<!--", ";"]
+
+/// Whether `line` has a comment that starts with `judgehint:`.
+pub fn has_judgehint(line: [u8]) -> bool {
+    let from = 0
+    loop {
+        let at = std.bytes.find(line, from, line.len, HINT)
+        if at == line.len { return false }
+        let end = at
+        while end > 0 && std.text.is_ascii_space(line[end - 1]) { end -= 1 }
+        if COMMENT_OPENERS.any({ opener => std.bytes.ends_with(line[..end], opener) }) { return true }
+        from = at + 1
+    }
+}
+
+/// Appends `text` as the inside of a JSON string.
+pub fn push_json_text(mut out: std.bytes.Bytes, text: [u8]) {
+    let at = 0
+    while at < text.len {
+        let stop = std.json.find_escape(text, at)
+        out.push_bytes(text[at..stop])
+        if stop < text.len { std.json.push_escape_byte(mut out, text[stop]) }
+        at = stop + 1
+    }
+}
+
+/// Appends each line of `text` with its number, as the inside of a JSON
+/// string, and adds what it finds to `scan`. A file's lines are numbered
+/// from 1; a directory's count carries on across its files, so a hint's
+/// line is its place in the whole.
+pub fn push_numbered(mut out: std.bytes.Bytes, text: [u8], mut scan: Scan) {
+    let number: u64 = 0
+    let at = 0
+    while at < text.len {
+        let newline = std.bytes.find_byte(text, at, text.len, '\n')
+        let end = if newline > at && text[newline - 1] == '\r' { newline - 1 } else { newline }
+        number += 1
+        scan.line_count += 1
+        if has_judgehint(text[at..end]) { scan.hints.push(scan.line_count) }
+        out.push_u64(number)
+        out.push_str(": ")
+        push_json_text(mut out, text[at..end])
+        out.push_str("\\n")
+        at = newline + 1
+    }
+}
+
+/// Ranges of `size` lines that cover a file of `line_count` lines.
+pub fn windows(line_count: u64, size: u64) -> Vec<Lines> {
+    let found: Vec<Lines> = []
+    let first = 1
+    while first <= line_count {
+        found.push(Lines { first, last: std.num.min(first + size - 1, line_count) })
+        first += size
+    }
+    found
+}
+
+/// Whether a range has a judgehint the model should weigh. A directory's
+/// hints count for all of it.
+pub fn Scan.hinted(scan: Scan, lines: Lines, directory: bool) -> bool {
+    !scan.hints.is_empty() && (directory || scan.hints.any({ line => line >= lines.first && line <= lines.last }))
+}

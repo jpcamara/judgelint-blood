@@ -1,0 +1,50 @@
+/// Tests for rules read from frontmatter.
+namespace judgelint
+
+test "reads frontmatter and uses the body for the message" {
+    let content = "---\nquestion: Does this code swallow an exception?\nyes_means: A rescue drops the error.\nno_means: Errors are logged or re-raised.\npaths: \"app/**/*.rb\"\nexcludes: [\"app/legacy/**\"]\nseverity: warning\nthreshold: 0.8\n---\n# Heading\n\nSwallowed exceptions\nhide bugs.\n"
+    let rules = test_spec(".judgelint/rules/no-silent-rescue.md", content)?
+    let rule = rules[0]
+    assert rule.id == "no-silent-rescue"
+    assert rule.question_key == "no_silent_rescue"
+    assert rule.yes_means == .Some("A rescue drops the error.")
+    assert rule.paths.to_raw() == ["app/**/*.rb"]
+    assert rule.severity.name() == "warning"
+    assert rule.threshold == 0.8
+    assert rule.message == "Swallowed exceptions hide bugs."
+    assert rule.applies_to("app/services/foo.rb")
+    assert rule.applies_to("app/foo.rb")
+    assert !rule.applies_to("app/legacy/old.rb")
+    assert !rule.applies_to("lib/foo.rb")
+}
+
+test "bare yes and no from yaml still mean answers" {
+    let rules = test_spec(".judgelint/rules/validates.md", "---\nquestion: Does this validate input first?\nfail_when: no\n---\n")?
+    let rule = rules[0]
+    assert !rule.fail_when_yes
+    assert (rule.violation_probability(0.2) - 0.8).abs() < 1e-9
+    assert rule.threshold == 0.7
+    assert rule.scope == .File
+}
+
+test "rejects unknown keys and missing questions" {
+    let unknown = try parse_spec(".judgelint/rules/bad.md", "---\nquestion: Q?\nyes: something\n---\n", 0.7, true)
+    assert unknown is .Err(.Yaml { bad: .UnknownKey { key: "yes", .. } })
+    let missing = try parse_spec(".judgelint/rules/bad.md", "---\npaths: [x]\n---\n", 0.7, true)
+    assert missing is .Err(bad) && bad.message().contains("needs a question")
+}
+
+test "rejects bad thresholds and answers that aren't yes or no" {
+    for threshold in ["high", "1.5", "0"] {
+        let content = "---\nquestion: Does this code smell?\nthreshold: $threshold\n---\n"
+        let rules = try parse_spec(".judgelint/rules/smell.md", content, 0.7, true)
+        assert rules is .Err(_)
+    }
+    let wrong = try Frontmatter.parse("fail_when: maybe\n", "a.md")
+    assert wrong is .Err(bad) && bad.message() == "a.md: fail_when is yes or no, not \"maybe\""
+}
+
+test "an empty file is one range to a rule about the whole file" {
+    assert test_rule("whole", "scope: file")?.ranges(0, 40) == [Lines { first: 1, last: 1 }]
+    assert test_rule("window", "")?.ranges(0, 40).is_empty()
+}

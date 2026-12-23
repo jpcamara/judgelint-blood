@@ -1,0 +1,334 @@
+/// One convention, asked of a file as a single yes/no question or choice.
+/// Rules come from specs (see spec.blood): a bullet in a CONVENTIONS.md or
+/// README, or a file in .judgelint/rules with a question in its frontmatter.
+///
+/// A window rule asks about each range of lines, so a finding says where it
+/// is; a file rule asks once about the whole file; a directory rule asks
+/// once about each directory its paths match, with all of the directory's
+/// files. A `fail_when: no` rule is about the whole file by default.
+/// `context` globs name files the model reads alongside, which are never
+/// judged themselves.
+namespace judgelint
+
+/// How much of the code one question is about.
+@derive(Copy, Eq)
+pub enum Scope {
+    Window
+    File
+    Directory
+}
+
+/// Whether breaking a rule fails the run.
+@derive(Copy, Eq)
+pub enum Severity {
+    Error
+    Warning
+}
+
+/// The severity's name in reports.
+pub fn Severity.name(severity: Severity) -> str {
+    match severity {
+        .Error => "error",
+        .Warning => "warning",
+    }
+}
+
+/// What an example should be judged as.
+@derive(Copy, Eq)
+pub enum Expected {
+    Pass
+    Fail
+}
+
+/// The name in reports and in example directories.
+pub fn Expected.name(expected: Expected) -> str {
+    match expected {
+        .Pass => "pass",
+        .Fail => "fail",
+    }
+}
+
+/// A first and last line, both counted from 1.
+@derive(Copy, Eq)
+pub struct Lines {
+    first: u64
+    last: u64
+}
+
+/// A rule's place in the list of rules.
+@derive(Copy, Eq, std.arena.Ordinal)
+pub struct RuleId {
+    index: u32
+}
+
+/// A Bad or Good code block under a spec's bullet. `judgelint test` judges it
+/// like a file in the rule's fail/ or pass/ examples.
+pub struct InlineExample {
+    expected: Expected
+    code: str
+    line: u64
+    language: str
+}
+
+/// The file name the model sees.
+pub fn InlineExample.name(example: InlineExample) -> str {
+    if example.language.is_empty() { "example" } else { "example.${example.language}" }
+}
+
+/// What a rule puts to the model.
+pub enum Asks {
+    /// A question, asked exactly as written.
+    Question { text: str }
+    /// A spec's bullet, asked whether the code breaks it.
+    Convention { text: str }
+}
+
+/// A spec's or rule file's frontmatter, and what a spec's bullet adds.
+pub struct Frontmatter {
+    id: Option<str> = .None
+    question: Option<str> = .None
+    convention: Option<str> = .None
+    yes_means: Option<str> = .None
+    no_means: Option<str> = .None
+    fail_when_yes: Option<bool> = .None
+    scope: Option<Scope> = .None
+    paths: Option<Vec<str>> = .None
+    excludes: Option<Vec<str>> = .None
+    context: Option<Vec<str>> = .None
+    severity: Option<Severity> = .None
+    threshold: Option<f64> = .None
+    message: Option<str> = .None
+}
+
+/// Rules that can't be read from what was written.
+pub enum RuleError {
+    Yaml { bad: BadYaml }
+    Pattern { bad: BadPattern }
+    NeedsQuestion { source: str }
+    /// `fail_when` set to something other than yes or no; `found` is it, as JSON.
+    BadFailWhen { source: str, found: str }
+    BadThreshold { source: str }
+    NoFrontmatter { path: str }
+    NeedsBullets { path: str }
+    NoRules
+    Collision { first: str, second: str }
+}
+
+/// What the user is told.
+pub fn RuleError.message(error: RuleError) -> str {
+    match error {
+        .Yaml { bad } => bad.message(),
+        .Pattern { bad } => bad.message(),
+        .NeedsQuestion { source } => "$source: a rule needs a question",
+        .BadFailWhen { source, found } => "$source: fail_when is yes or no, not $found",
+        .BadThreshold { source } => "$source: threshold must be between 0 and 1",
+        .NoFrontmatter { path } => "$path: rules start with a --- frontmatter block",
+        .NeedsBullets { path } => "$path: a rule needs a question, or bullets to turn into rules",
+        .NoRules => "No rules: write your conventions as bullets in CONVENTIONS.md, or run `judgelint init`",
+        .Collision { first, second } => "Rule ids collide: $first, $second",
+    }
+}
+
+priv const FRONTMATTER_KEYS: [str; 15] = [
+    "id", "question", "convention", "yes_means", "no_means", "fail_when", "scope", "cohort", "paths", "excludes",
+    "context", "severity", "threshold", "message", "type",
+]
+
+/// The scope at `scope`, or the one its older name `cohort` gives.
+priv fn scope_of(fields: Fields) -> Option<Scope> fails { BadYaml } {
+    if fields.text(fields.root, "scope")? is .Some(name) {
+        return match name {
+            "window" => .Some(.Window),
+            "file" => .Some(.File),
+            "directory" => .Some(.Directory),
+            _ => fail fields.wrong("scope", "window, file or directory"),
+        }
+    }
+    let cohort = fields.text(fields.root, "cohort")? ?? return .None
+    match cohort {
+        "by_file" => .Some(.File),
+        "by_directory" => .Some(.Directory),
+        _ => fail fields.wrong("cohort", "by_file or by_directory"),
+    }
+}
+
+/// Whether yes is the failing answer. YAML may read yes and no as booleans.
+priv fn fail_when_of(fields: Fields) -> Option<bool> fails { RuleError } {
+    let node = fields.value(fields.root, "fail_when")?
+    if fields.is_plain(node) && fields.doc.as_bool(node) is .Some(flag) { return .Some(flag) }
+    let word = if fields.doc.kind(node) == .Scalar { fields.doc.as_str(node) ?? "" } else { "" }
+    if word == "yes" || word == "no" { return .Some(word == "yes") }
+    let found = std.bytes.Bytes.new()
+    fields.push_json(node, mut found)
+    fail .BadFailWhen { source: fields.path.clone(), found: found.to_str() ?? "" }
+}
+
+/// Everything in the frontmatter but `fail_when`.
+priv fn frontmatter_settings(fields: Fields) -> Frontmatter fails { BadYaml } {
+    if fields.root is .Some(root) { fields.allow_only(root, FRONTMATTER_KEYS)? }
+    let at = fields.root
+    let severity: Option<Severity> = match fields.text(at, "severity")? {
+        .Some("error") => .Some(.Error),
+        .Some("warning") => .Some(.Warning),
+        .Some(_) => fail fields.wrong("severity", "error or warning"),
+        .None => .None,
+    }
+    Frontmatter {
+        id: fields.text(at, "id")?,
+        question: fields.text(at, "question")?,
+        convention: fields.text(at, "convention")?,
+        yes_means: fields.text(at, "yes_means")?,
+        no_means: fields.text(at, "no_means")?,
+        scope: scope_of(fields)?,
+        paths: fields.list(at, "paths")?,
+        excludes: fields.list(at, "excludes")?,
+        context: fields.list(at, "context")?,
+        severity,
+        threshold: fields.number(at, "threshold")?,
+        message: fields.text(at, "message")?,
+    }
+}
+
+/// The frontmatter written as `yaml` in the file at `path`.
+pub fn Frontmatter.parse(yaml: str, path: str) -> Frontmatter fails { RuleError } {
+    let fields = Fields.parse(yaml, path) catch { bad => fail .Yaml { bad } }
+    let data = frontmatter_settings(fields) catch { bad => fail .Yaml { bad } }
+    data.fail_when_yes = fail_when_of(fields)?
+    data
+}
+
+/// One rule.
+pub struct Rule {
+    id: str
+    asks: Asks
+    yes_means: Option<str>
+    no_means: Option<str>
+    fail_when_yes: bool
+    scope: Scope
+    paths: Patterns
+    excludes: Patterns
+    context: Vec<str>
+    severity: Severity
+    threshold: f64
+    message: str
+    source: str
+    examples_dir: str
+    /// A spec's body, which the model reads alongside the file.
+    prose: Option<str>
+    inline_examples: Vec<InlineExample>
+    /// The id as a question key: letters, digits and underscores.
+    question_key: str
+}
+
+/// The text trimmed, or none when it's blank.
+priv fn nonblank(value: Option<str>) -> Option<str> {
+    let trimmed = (value?).trim()
+    if trimmed.is_empty() { .None } else { .Some(trimmed) }
+}
+
+/// The first paragraph of a rule file's body that isn't a heading, on one line.
+priv fn first_paragraph(body: str) -> Option<str> {
+    let paragraph: Vec<str> = []
+    for line in body.lines() {
+        let line = line.trim()
+        if !line.is_empty() {
+            paragraph.push(line)
+        } else if !paragraph.is_empty() {
+            if !paragraph[0].starts_with("#") { break }
+            paragraph.clear()
+        }
+    }
+    if paragraph.is_empty() || paragraph[0].starts_with("#") { .None } else { .Some(std.text.join(paragraph, " ")) }
+}
+
+/// A path's file name without its last extension.
+priv fn file_stem(path: str) -> str {
+    let name = std.path.file_name(path) ?? path.clone()
+    let dot = name.rfind(".") ?? name.len()
+    if dot == 0 { name } else { name[..dot].clone() }
+}
+
+/// `id` with everything but letters, digits and underscores made underscores.
+priv fn question_key_of(id: str) -> str {
+    let key = ""
+    for c in id.chars() {
+        let kept = c < 128 && (std.text.is_ascii_alnum(c.to_u8()) || c == '_')
+        key.push_scalar(if kept { c } else { '_' })
+    }
+    key
+}
+
+/// A rule from its frontmatter. `source` is the file it's written in and
+/// `body` the text after a rule file's frontmatter, which gives the message
+/// when nothing else does. `prose` is a spec's body.
+pub fn Rule.new(
+    move data: Frontmatter,
+    source: str,
+    body: str,
+    default_threshold: f64,
+    examples_dir: Option<str>,
+    move prose: Option<str>,
+    move inline_examples: Vec<InlineExample>,
+) -> Rule fails { RuleError } {
+    let id = match std.mem.take(mut data.id) {
+        .Some(id) => if id.is_empty() { file_stem(source) } else { id },
+        .None => file_stem(source),
+    }
+    let question = nonblank(std.mem.take(mut data.question))
+    let convention = nonblank(std.mem.take(mut data.convention))
+    let fail_when_yes = data.fail_when_yes ?? true
+    let threshold = data.threshold ?? default_threshold
+    if !(threshold > 0.0 && threshold <= 1.0) { fail .BadThreshold { source: source.clone() } }
+    let message = nonblank(std.mem.take(mut data.message)) ?? first_paragraph(body) ?? question.clone()
+        ?? convention.clone() ?? ""
+    let asks: Asks = match convention {
+        .Some(text) => .Convention { text },
+        .None => .Question { text: question ?? fail .NeedsQuestion { source: source.clone() } },
+    }
+    Rule {
+        question_key: question_key_of(id),
+        asks,
+        yes_means: nonblank(std.mem.take(mut data.yes_means)),
+        no_means: nonblank(std.mem.take(mut data.no_means)),
+        fail_when_yes,
+        scope: data.scope ?? if fail_when_yes { Scope.Window } else { Scope.File },
+        paths: Patterns.new(std.mem.take(mut data.paths) ?? ["**/*"]) catch { bad => fail .Pattern { bad } },
+        excludes: Patterns.new(std.mem.take(mut data.excludes) ?? []) catch { bad => fail .Pattern { bad } },
+        context: std.mem.take(mut data.context) ?? [],
+        severity: data.severity ?? .Error,
+        threshold,
+        message,
+        examples_dir: examples_dir.clone() ?? (source.strip_suffix(".md") ?? source.clone()),
+        source: source.clone(),
+        prose,
+        inline_examples,
+        id,
+    }
+}
+
+/// Whether breaking the rule fails the run.
+pub fn Rule.is_error(rule: Rule) -> bool {
+    rule.severity == .Error
+}
+
+/// Whether the rule governs `path`.
+pub fn Rule.applies_to(rule: Rule, path: str) -> bool {
+    rule.paths.is_match(path) && !rule.excludes.is_match(path)
+}
+
+/// Whether the rule is a spec's bullet.
+pub fn Rule.is_convention(rule: Rule) -> bool {
+    rule.asks is .Convention { .. }
+}
+
+/// The ranges to ask about in a source of `line_count` lines: windows of
+/// `size` lines, or the whole file or directory, even an empty one, which
+/// can still break a rule.
+pub fn Rule.ranges(rule: Rule, line_count: u64, size: u64) -> Vec<Lines> {
+    if rule.scope == .Window { windows(line_count, size) } else { [Lines { first: 1, last: std.num.max(line_count, 1) }] }
+}
+
+/// The probability the code breaks the rule, from the probability of yes.
+pub fn Rule.violation_probability(rule: Rule, yes: f64) -> f64 {
+    if rule.fail_when_yes { yes } else { 1.0 - yes }
+}

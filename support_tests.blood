@@ -1,0 +1,27 @@
+/// Helpers the tests share.
+namespace judgelint
+
+/// A rule file's rule, as its frontmatter declares it: "Does this code
+/// smell?" of app/**/*.rb unless `yaml` says otherwise.
+priv fn test_rule(id: str, yaml: str) -> Rule fails { RuleError } {
+    let source = ".judgelint/rules/$id.md"
+    let data = Frontmatter.parse(yaml, source)?
+    if data.convention.is_none() && data.question.is_none() { data.question = .Some("Does this code smell?") }
+    if data.paths.is_none() { data.paths = .Some(["app/**/*.rb"]) }
+    if data.message.is_none() { data.message = .Some("Smells.") }
+    Rule.new(move data, source, "", 0.7, .None, .None, [])?
+}
+
+/// A spec's bullet as a rule, from README.md.
+priv fn test_bullet(convention: str) -> Rule fails { RuleError } {
+    Rule.new(Frontmatter { convention: .Some(convention.clone()) }, "README.md", "", 0.7, .None, .None, [])?
+}
+
+/// The rules a file at `path` holding `content` gives.
+priv fn test_spec(path: str, content: str) -> Vec<Rule> fails { RuleError } {
+    parse_spec(path, content, 0.7, path.starts_with(".judgelint/rules/"))?
+}
+
+priv fn rule_ids(rules: [Rule]) -> Vec<str> {
+    [r.id.clone() for r in rules]
+}

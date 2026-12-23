@@ -27,3 +27,104 @@ pub fn Protocol.label(protocol: Protocol) -> str {
         .Decisions => "Decisions",
     }
 }
+
+/// Where the state goes in a request.
+pub fn Protocol.state_key(protocol: Protocol) -> str {
+    match protocol {
+        .SystemOne => "state",
+        .Decisions => "input",
+    }
+}
+
+/// The protocol's place in a pair of per-protocol values.
+pub fn Protocol.slot(protocol: Protocol) -> u64 {
+    match protocol {
+        .SystemOne => 0,
+        .Decisions => 1,
+    }
+}
+
+/// Appends `"name":` to an object being written, with the comma it needs.
+priv fn push_member_name(mut out: std.bytes.Bytes, name: str) {
+    if !(out.is_empty() || std.bytes.ends_with(out, "{")) { out.push_byte(',') }
+    std.json.push_str(mut out, name)
+    out.push_byte(':')
+}
+
+/// Appends `"name":"text"`.
+priv fn push_text_member(mut out: std.bytes.Bytes, name: str, text: str) {
+    push_member_name(mut out, name)
+    std.json.push_str(mut out, text)
+}
+
+/// System One: yes/no is "noul" and its criteria are keyed true and false; a
+/// choice's options are its criteria.
+priv fn push_system_one(mut out: std.bytes.Bytes, question: Question) {
+    out.push_byte('{')
+    match question.form {
+        .Choice { options } => {
+            push_text_member(mut out, "type", "choice")
+            push_text_member(mut out, "instructions", question.instructions)
+            push_member_name(mut out, "criteria")
+            out.push_byte('{')
+            for option in options {
+                push_member_name(mut out, option.name)
+                if option.about is .Some(about) { std.json.push_str(mut out, about) } else { out.push_str("null") }
+            }
+            out.push_byte('}')
+        },
+        .YesNo { yes_means, no_means } => {
+            push_text_member(mut out, "type", "noul")
+            push_text_member(mut out, "instructions", question.instructions)
+            if yes_means.is_some() || no_means.is_some() {
+                push_member_name(mut out, "criteria")
+                out.push_byte('{')
+                if yes_means is .Some(yes) { push_text_member(mut out, "true", yes) }
+                if no_means is .Some(no) { push_text_member(mut out, "false", no) }
+                out.push_byte('}')
+            }
+        },
+    }
+    out.push_byte('}')
+}
+
+/// Decisions: questions carry their names, yes/no is "predicate" with its
+/// criteria as lines of the instructions, as RubyLLM and LiteLLM do, and a
+/// choice lists its options as {value, description}.
+priv fn push_decision(mut out: std.bytes.Bytes, question: Question) {
+    out.push_byte('{')
+    match question.form {
+        .Choice { options } => {
+            push_text_member(mut out, "type", "choice")
+            push_text_member(mut out, "name", question.key)
+            push_text_member(mut out, "instructions", question.instructions)
+            push_member_name(mut out, "choices")
+            out.push_byte('[')
+            for option in options {
+                if !std.bytes.ends_with(out, "[") { out.push_byte(',') }
+                out.push_byte('{')
+                push_text_member(mut out, "value", option.name)
+                if option.about is .Some(about) { push_text_member(mut out, "description", about) }
+                out.push_byte('}')
+            }
+            out.push_byte(']')
+        },
+        .YesNo { yes_means, no_means } => {
+            let instructions = question.instructions.clone()
+            if yes_means is .Some(yes) { instructions.push("\nYes: $yes") }
+            if no_means is .Some(no) { instructions.push("\nNo: $no") }
+            push_text_member(mut out, "type", "predicate")
+            push_text_member(mut out, "name", question.key)
+            push_text_member(mut out, "instructions", instructions)
+        },
+    }
+    out.push_byte('}')
+}
+
+/// Appends `question` as the protocol asks it.
+pub fn Protocol.push_question(protocol: Protocol, mut out: std.bytes.Bytes, question: Question) {
+    match protocol {
+        .SystemOne => push_system_one(mut out, question),
+        .Decisions => push_decision(mut out, question),
+    }
+}

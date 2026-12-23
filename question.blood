@@ -1,0 +1,220 @@
+/// One rule asked about one range of a file. The model sees the whole file;
+/// the question points at the lines. When a change touched only some of a
+/// window's lines, it points at those, so code the change didn't touch can't
+/// fail it.
+///
+/// A spec's bullet is a choice between breaking the rule, following it, and
+/// the rule not applying. The same request asks which line (or, for a
+/// directory, which file) breaks the rule most clearly, so a finding can name
+/// it. A rule written as a question is asked yes or no, as written. Code with
+/// a judgehint comment is also asked, yes or no, whether the hint excuses it.
+///
+/// Files share their questions, so a question works out its wording, options
+/// and size once, while the run is planned, and keeps them.
+namespace judgelint
+
+priv const BREAKS: str = "The code clearly breaks the rule."
+priv const FOLLOWS: str = "The code follows the rule."
+priv const NOT_APPLICABLE: str = "The rule doesn't apply to this code."
+priv const EXCUSED: str = "A judgehint comment is about this rule, and gives a reason the code may break it."
+priv const NOT_EXCUSED: str = "No judgehint comment is about this rule. Any judgehint is about a different rule, or gives no reason."
+
+/// What a question is for.
+@derive(Copy, Eq)
+pub enum QuestionKind {
+    Verdict
+    Where
+    Excuse
+}
+
+/// One thing a choice can be answered with, and what it means.
+@derive(Eq)
+pub struct ChoiceOption {
+    name: str
+    about: Option<str>
+}
+
+/// How a question is answered.
+pub enum Form {
+    /// Yes or no, and what each means when the rule says.
+    YesNo { yes_means: Option<str>, no_means: Option<str> }
+    /// One of some options.
+    Choice { options: Vec<ChoiceOption> }
+}
+
+/// One question, as every file that shares it is asked it.
+pub struct Question {
+    lines: Lines
+    kind: QuestionKind
+    /// The changed lines in the range, or none to ask about all of it.
+    changed: Option<Vec<u64>>
+    key: str
+    instructions: str
+    form: Form
+    /// What the cache files its answers under.
+    digest: str
+    /// What the question adds to a request, in each protocol.
+    tokens: [u64; 2]
+}
+
+/// The lines asked about: "lines 41-80", or the changed ones, as "line 7" or
+/// "lines 3, 7-9".
+priv fn span(lines: Lines, changed: Option<Vec<u64>>) -> str {
+    let Some(changed) = changed else { return "lines ${lines.first}-${lines.last}" }
+    if changed.len() == 1 { return "line ${changed[0]}" }
+    let runs: Vec<Lines> = []
+    for line in changed {
+        let extends = !runs.is_empty() && runs[runs.len() - 1].last + 1 == line
+        if extends { runs[runs.len() - 1].last = line } else { runs.push(Lines { first: line, last: line }) }
+    }
+    let parts = [if run.first == run.last { "${run.first}" } else { "${run.first}-${run.last}" } for run in runs]
+    "lines ${std.text.join(parts, ", ")}"
+}
+
+/// A verdict question's wording for a rule asked as written. "Answer yes
+/// only when..." keeps the model from flagging code the rule doesn't cover.
+priv fn question_as_written(rule: Rule, text: str, lines: Lines, changed: Option<Vec<u64>>) -> str {
+    let asked = if rule.scope == .Window {
+        "Look at ${span(lines, changed)} of the file; the rest is context. $text"
+    } else {
+        text.clone()
+    }
+    if !rule.fail_when_yes { return asked }
+    let scope = match rule.scope {
+        .Window => "those lines do it",
+        .File => "the code does it",
+        .Directory => "the files do it",
+    }
+    "$asked Answer yes only when $scope, not when the question doesn't apply."
+}
+
+priv fn instructions_for(rule: Rule, lines: Lines, kind: QuestionKind, changed: Option<Vec<u64>>) -> str {
+    match kind {
+        .Excuse => {
+            let place = match rule.scope {
+                .Window => "in lines ${lines.first}-${lines.last} of the file",
+                .File => "in the file",
+                .Directory => "in the files",
+            }
+            let named = if rule.asks is .Convention { text } { text } else { rule.message }
+            "Does a judgehint comment $place explain why the code intentionally departs from the following team rule, with a reason specific to this rule? Rule: $named"
+        },
+        .Where => {
+            let which = if rule.scope == .Directory { "Which file" } else { "Which line, given by its number as L<number>," }
+            let convention = if rule.asks is .Convention { text } { text } else { "" }
+            "$which most clearly breaks the following team rule? Rule: $convention"
+        },
+        .Verdict => match rule.asks {
+            .Convention { text } => {
+                let one_line = if changed is .Some(touched) { touched.len() == 1 } else { false }
+                let verb = if rule.scope == .File || one_line { "does" } else { "do" }
+                let subject = match rule.scope {
+                    .Window => "${span(lines, changed)} of the file",
+                    .File => "the file",
+                    .Directory => "the files",
+                }
+                "How $verb $subject relate to the following team rule? Rule: $text"
+            },
+            .Question { text } => question_as_written(rule, text, lines, changed),
+        },
+    }
+}
+
+/// How a question of `kind` is answered. `places` are a where question's
+/// options for a directory, its files as the model sees them; a window's are
+/// its line ids (L12).
+priv fn form_for(rule: Rule, lines: Lines, kind: QuestionKind, move places: Option<Vec<str>>) -> Form {
+    match kind {
+        .Excuse => .YesNo { yes_means: .Some(EXCUSED), no_means: .Some(NOT_EXCUSED) },
+        .Where => {
+            let places = places ?? ["L$line" for line in lines.first..lines.last + 1]
+            let options = Vec.with_capacity<ChoiceOption>(places.len())
+            for name in move places { options.push(ChoiceOption { name, about: .None }) }
+            .Choice { options }
+        },
+        .Verdict => if rule.is_convention() {
+            .Choice { options: [
+                ChoiceOption { name: "breaks", about: .Some(rule.yes_means.clone() ?? BREAKS) },
+                ChoiceOption { name: "follows", about: .Some(rule.no_means.clone() ?? FOLLOWS) },
+                ChoiceOption { name: "not_applicable", about: .Some(NOT_APPLICABLE) },
+            ] }
+        } else {
+            .YesNo { yes_means: rule.yes_means.clone(), no_means: rule.no_means.clone() }
+        },
+    }
+}
+
+/// The digest answers are cached under: of the wording, what yes and no
+/// mean, and the options, as the Rust version serialized them.
+priv fn question_digest(instructions: str, form: Form) -> str {
+    let json = std.bytes.Bytes.new()
+    json.push_byte('[')
+    std.json.push_str(mut json, instructions)
+    json.push_byte(',')
+    match form {
+        .YesNo { yes_means, no_means } => {
+            std.json.push_str(mut json, yes_means.clone() ?? "")
+            json.push_byte(',')
+            std.json.push_str(mut json, no_means.clone() ?? "")
+            json.push_str(",[]")
+        },
+        .Choice { options } => {
+            json.push_str("\"\",\"\",[")
+            for option in options {
+                if !std.bytes.ends_with(json, "[") { json.push_byte(',') }
+                json.push_byte('[')
+                std.json.push_str(mut json, option.name)
+                json.push_byte(',')
+                if option.about is .Some(about) { std.json.push_str(mut json, about) } else { json.push_str("null") }
+                json.push_byte(']')
+            }
+            json.push_byte(']')
+        },
+    }
+    json.push_byte(']')
+    std.enc.hex_32(std.crypto.sha256(json))
+}
+
+/// The question `rule` asks of `lines`.
+pub fn Question.new(
+    rule: Rule,
+    lines: Lines,
+    kind: QuestionKind,
+    move places: Option<Vec<str>>,
+    move changed: Option<Vec<u64>>,
+) -> Question {
+    let suffix = match kind {
+        .Excuse => ".excused",
+        .Where => ".where",
+        .Verdict => "",
+    }
+    let instructions = instructions_for(rule, lines, kind, changed)
+    let form = form_for(rule, lines, kind, move places)
+    let question = Question {
+        lines,
+        kind,
+        changed,
+        key: "${rule.question_key}.${lines.first}-${lines.last}$suffix",
+        digest: question_digest(instructions, form),
+        instructions,
+        form,
+        tokens: [0, 0],
+    }
+    let rendered = std.bytes.Bytes.new()
+    for protocol in [Protocol.SystemOne, Protocol.Decisions] {
+        rendered.clear()
+        protocol.push_question(mut rendered, question)
+        question.tokens[protocol.slot()] = (rendered.len() + question.key.len() + 6) / 3
+    }
+    question
+}
+
+/// Whether the question is a choice.
+pub fn Question.is_choice(question: Question) -> bool {
+    question.form is .Choice { .. }
+}
+
+/// How many options a choice has; none for yes or no.
+pub fn Question.option_count(question: Question) -> u64 {
+    if question.form is .Choice { options } { options.len() } else { 0 }
+}

@@ -89,7 +89,8 @@ pub fn Fields.value(fields: Fields, map: Option<yaml.NodeId>, key: str) -> Optio
     if fields.doc.is_null(node) { .None } else { .Some(node) }
 }
 
-priv fn Fields.wrong(fields: Fields, key: str, expected: str) -> BadYaml {
+/// The failure for a value at `key` that isn't `expected`.
+pub fn Fields.wrong(fields: Fields, key: str, expected: str) -> BadYaml {
     .WrongKind { path: fields.path.clone(), key: key.clone(), expected: expected.clone() }
 }
 

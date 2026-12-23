@@ -18,13 +18,14 @@ pub const RETRIES: u64 = 3
 /// Answers this far below the threshold, or less, are uncertain: reported, never failing.
 priv const UNCERTAIN_BAND: f64 = 0.3
 
-/// A setting with a value judgelint can't use.
+/// A config judgelint can't use.
 pub enum ConfigError {
+    Yaml { bad: BadYaml }
+    Pattern { bad: BadPattern }
     NoModels
     BadThreshold
     /// A model entry that is neither a name nor a mapping.
     BadEntry
-    BadProtocol { name: str }
     /// A limit set to zero.
     BadCount { key: str }
     BadAuth { text: str }
@@ -34,10 +35,11 @@ pub enum ConfigError {
 /// What the user is told.
 pub fn ConfigError.message(error: ConfigError) -> str {
     match error {
+        .Yaml { bad } => bad.message(),
+        .Pattern { bad } => bad.message(),
         .NoModels => "models needs at least one model",
         .BadThreshold => "threshold must be a number between 0 and 1",
         .BadEntry => "models: each model is a provider name or a mapping",
-        .BadProtocol { name } => "models: protocol is system_one or decisions, not $name",
         .BadCount { key } => "models: $key must be at least 1",
         .BadAuth { text } => "auth is bearer, basic, none, or header:<name>, not $text",
         .BadPrice => "models: price_per_million must be a number, 0 or more",
@@ -235,11 +237,11 @@ priv fn provider_options(fields: Fields, entry: yaml.NodeId) -> Vec<JsonMember> 
     found
 }
 
-priv fn settings_from_mapping(fields: Fields, entry: yaml.NodeId) -> ModelSettings fails { BadYaml, ConfigError } {
+priv fn settings_from_mapping(fields: Fields, entry: yaml.NodeId) -> ModelSettings fails { BadYaml } {
     fields.allow_only(entry, MODEL_KEYS)?
     let at: Option<yaml.NodeId> = .Some(entry)
     let protocol: Option<Protocol> = match fields.text(at, "protocol")? {
-        .Some(name) => .Some(Protocol.from_name(name) ?? fail .BadProtocol { name }),
+        .Some(name) => .Some(Protocol.from_name(name) ?? fail fields.wrong("protocol", "system_one or decisions")),
         .None => .None,
     }
     ModelSettings {
@@ -374,12 +376,14 @@ pub fn Endpoint.from_name(text: str) -> Endpoint needs { std.sys.Env } fails { C
 }
 
 /// The endpoint one entry of `models` gives: a name, or a mapping.
-pub fn Endpoint.from_entry(fields: Fields, entry: yaml.NodeId) -> Endpoint
-    needs { std.sys.Env } fails { BadYaml, ConfigError } {
+pub fn Endpoint.from_entry(fields: Fields, entry: yaml.NodeId) -> Endpoint needs { std.sys.Env } fails { ConfigError } {
     match fields.doc.kind(entry) {
         .Scalar => Endpoint.from_name(fields.doc.as_str(entry) ?? "")?,
-        .Map => endpoint_from_settings(move settings_from_mapping(fields, entry)?)?,
-        _ => fail ConfigError.BadEntry,
+        .Map => {
+            let settings = settings_from_mapping(fields, entry) catch { bad => fail .Yaml { bad } }
+            endpoint_from_settings(move settings)?
+        },
+        _ => fail .BadEntry,
     }
 }
 
@@ -404,32 +408,53 @@ pub struct Config {
     max_cost_usd: f64
 }
 
+/// The file's own settings, as written.
+priv struct FileSettings {
+    models: Option<yaml.NodeId>
+    threshold: Option<f64>
+    ignore: Vec<str>
+    max_cost_usd: Option<f64>
+}
+
+priv fn file_settings(fields: Fields) -> FileSettings fails { BadYaml } {
+    if fields.root is .Some(root) { fields.allow_only(root, ["models", "threshold", "ignore", "max_cost_usd"])? }
+    FileSettings {
+        models: fields.value(fields.root, "models"),
+        threshold: fields.number(fields.root, "threshold")?,
+        ignore: fields.list(fields.root, "ignore")? ?? [],
+        max_cost_usd: fields.number(fields.root, "max_cost_usd")?,
+    }
+}
+
+/// The endpoints `entries` names: one entry, or a list of them.
+priv fn endpoints_of(fields: Fields, entries: yaml.NodeId) -> Vec<Endpoint> needs { std.sys.Env } fails { ConfigError } {
+    if fields.doc.kind(entries) != .Seq { return [Endpoint.from_entry(fields, entries)?] }
+    let models: Vec<Endpoint> = []
+    for entry in fields.children(entries) { models.push(Endpoint.from_entry(fields, entry)?) }
+    models
+}
+
 /// The config in `text`, the contents of `file`, or the defaults when there
 /// is no file. `model`, from --model, replaces the file's models.
 pub fn Config.parse(text: Option<str>, file: str, model: Option<str>) -> Config
-    needs { std.sys.Env } fails { BadYaml, BadPattern, ConfigError } {
-    let fields = Fields.parse(text ?? "", file)?
-    if fields.root is .Some(root) { fields.allow_only(root, ["models", "threshold", "ignore", "max_cost_usd"])? }
-    let models: Vec<Endpoint> = []
-    if model is .Some(name) {
-        models.push(Endpoint.from_name(name)?)
-    } else if fields.value(fields.root, "models") is .Some(entries) {
-        if fields.doc.kind(entries) == .Seq {
-            for entry in fields.children(entries) { models.push(Endpoint.from_entry(fields, entry)?) }
-        } else {
-            models.push(Endpoint.from_entry(fields, entries)?)
-        }
+    needs { std.sys.Env } fails { ConfigError } {
+    let fields = Fields.parse(text ?? "", file) catch { bad => fail .Yaml { bad } }
+    let settings = file_settings(fields) catch { bad => fail .Yaml { bad } }
+    let models: Vec<Endpoint> = if model is .Some(name) {
+        [Endpoint.from_name(name)?]
+    } else if settings.models is .Some(entries) {
+        endpoints_of(fields, entries)?
     } else {
-        models.push(Endpoint.from_name("typesafe")?)
+        [Endpoint.from_name("typesafe")?]
     }
-    if models.is_empty() { fail ConfigError.NoModels }
-    let threshold = fields.number(fields.root, "threshold")? ?? 0.7
-    if !(threshold >= 0.01 && threshold <= 1.0) { fail ConfigError.BadThreshold }
+    if models.is_empty() { fail .NoModels }
+    let threshold = settings.threshold ?? 0.7
+    if !(threshold >= 0.01 && threshold <= 1.0) { fail .BadThreshold }
     Config {
         models,
         threshold,
-        ignore: Patterns.new(fields.list(fields.root, "ignore")? ?? [])?,
-        max_cost_usd: fields.number(fields.root, "max_cost_usd")? ?? 1.0,
+        ignore: Patterns.new(std.mem.take(mut settings.ignore)) catch { bad => fail .Pattern { bad } },
+        max_cost_usd: settings.max_cost_usd ?? 1.0,
     }
 }
 

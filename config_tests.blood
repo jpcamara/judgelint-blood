@@ -2,12 +2,12 @@
 namespace judgelint
 
 /// The config a .judgelint.yml of `yaml` gives, with --model `model`.
-priv fn config_of(yaml: str, model: Option<str>) -> Config needs { std.sys.Env } fails { BadYaml, BadPattern, ConfigError } {
+priv fn config_of(yaml: str, model: Option<str>) -> Config needs { std.sys.Env } fails { ConfigError } {
     Config.parse(.Some(yaml.clone()), CONFIG_FILE, model)?
 }
 
 /// The endpoint a model entry written as `yaml` gives.
-priv fn endpoint_of(yaml: str) -> Endpoint needs { std.sys.Env } fails { BadYaml, BadPattern, ConfigError } {
+priv fn endpoint_of(yaml: str) -> Endpoint needs { std.sys.Env } fails { ConfigError } {
     let config = config_of("models: [$yaml]\n", .None)?
     config.models.pop() ?? fail ConfigError.NoModels
 }
@@ -93,8 +93,8 @@ test "rejects unknown keys and bad values" {
             "models: [{batch_size: 0}]\n",
             "models: [[typesafe]]\n",
         ] {
-            let loaded: Option<Config> = try config_of(yaml, .None)
-            assert loaded.is_none()
+            let loaded = try config_of(yaml, .None)
+            assert loaded is .Err(_)
         }
     }
 }
