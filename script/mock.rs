@@ -1,12 +1,24 @@
 //! A decision-model endpoint on localhost for the benchmarks. It answers both
 //! protocols the way the end-to-end tests' stub does: yes with probability
 //! 0.9 when the request mentions SMELL, and 0.1 otherwise. Connections are
-//! kept open, one thread each, so the mock is never the slow part.
+//! kept open, one thread each, so the mock is never the slow part unless
+//! it's asked to be.
+//!
+//! The first part of the request's path can ask for a wait before the
+//! answer, so one mock serves every case and a config chooses by its
+//! `api_base`:
+//!
+//!   /flat/200/...  200 ms before every answer
+//!   /varied/7/...  100 to 300 ms for most requests, 500 to 1,000 ms for one
+//!                  in ten and 2 s for one in fifty, chosen by a hash of the
+//!                  request's body and the number, so every client waits
+//!                  the same and another number deals the waits differently
 //!
 //! usage: mock [PORT]   (prints the port it listens on, then serves)
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::time::Duration;
 
 enum Json {
     Null,
@@ -204,6 +216,30 @@ fn answers(body: &[u8]) -> String {
     out
 }
 
+/// FNV-1a, so the wait a body gets is the same on every run.
+fn hash(body: &[u8]) -> u64 {
+    body.iter().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x0000_0100_0000_01b3))
+}
+
+/// How long the path asks to wait before answering `body`.
+fn wait(path: &str, body: &[u8]) -> Duration {
+    let mut parts = path.trim_start_matches('/').split('/');
+    let millis = match parts.next() {
+        Some("flat") => parts.next().and_then(|ms| ms.parse().ok()).unwrap_or(0),
+        Some("varied") => {
+            let deal: u64 = parts.next().and_then(|n| n.parse().ok()).unwrap_or(0);
+            let h = (hash(body) ^ deal).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 16;
+            match (h % 50, h % 10) {
+                (0, _) => 2000,
+                (_, 0) => 500 + (h / 50) % 501,
+                _ => 100 + (h / 50) % 201,
+            }
+        }
+        _ => 0,
+    };
+    Duration::from_millis(millis)
+}
+
 fn serve(stream: TcpStream) -> std::io::Result<()> {
     stream.set_nodelay(true)?;
     let mut reader = BufReader::new(stream.try_clone()?);
@@ -214,6 +250,7 @@ fn serve(stream: TcpStream) -> std::io::Result<()> {
         if reader.read_line(&mut line)? == 0 {
             return Ok(());
         }
+        let path = line.split(' ').nth(1).unwrap_or("").to_string();
         let mut length = 0;
         loop {
             line.clear();
@@ -230,6 +267,10 @@ fn serve(stream: TcpStream) -> std::io::Result<()> {
         let mut body = vec![0; length];
         reader.read_exact(&mut body)?;
         let answer = answers(&body);
+        let pause = wait(&path, &body);
+        if !pause.is_zero() {
+            std::thread::sleep(pause);
+        }
         let head = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
             answer.len()
