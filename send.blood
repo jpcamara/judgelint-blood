@@ -1,14 +1,13 @@
 /// Sends a plan's requests and settles its jobs with what comes back.
-/// Requests go out a window of whole jobs at a time. Each job's state is
-/// written again from its source, so a file that changed since it was
-/// planned isn't sent, and no state is held while it waits its turn.
+/// Requests go out a window at a time. Each job's state is written again
+/// from its source, so a file that changed since it was planned isn't
+/// sent, and no state is held while it waits its turn.
 namespace judgelint
 
-/// How many requests are out at once, across every file.
+/// How many requests are out at once, across every file. A window is as
+/// many: each request holds its body, so this bounds what a run of any size
+/// keeps in memory, and how many are sent after one fails.
 priv const REQUESTS_AT_ONCE: u64 = 32
-/// About how many requests are made ready before any is sent. Each holds
-/// its body, so this bounds what a run of any size keeps in memory.
-priv const WINDOW: u64 = 64
 
 /// Why sending stopped.
 pub enum SendError {
@@ -69,35 +68,39 @@ priv fn Sender.new(run: Run) -> Sender needs { std.sys.Env } fails { SendError }
     Sender { targets }
 }
 
-/// Where the window that starts at `from` ends: after about WINDOW
-/// requests, and all of the last job's.
-priv fn window_end(requests: [Request], from: u64) -> u64 {
-    let end = std.num.min(from + WINDOW, requests.len)
-    while end < requests.len && requests[end].job == requests[end - 1].job { end += 1 }
-    end
+/// How many requests the job of the request at `at`, its first, has.
+priv fn requests_of_job(requests: [Request], at: u64) -> u64 {
+    let end = at + 1
+    while end < requests.len && requests[end].job == requests[at].job { end += 1 }
+    end - at
 }
 
-/// Starts the window of the requests at `from..end`, with nothing answered.
+/// Starts the window of the requests at `from..end`. A job the last window
+/// ended in the middle of keeps the answers it has.
 priv fn Sender.open_window(mut sender: Sender, run: Run, plan: Plan, from: u64, end: u64) {
-    sender.from = from
+    let models = run.models.len()
+    let last = sender.jobs.len()
+    let carried = last > 0 && sender.jobs[last - 1] == plan.requests[from].job
+    let open = if carried { sender.open[last - 1] } else { 0 }
     sender.jobs.clear()
-    sender.slots.clear()
     sender.open.clear()
-    for request in plan.requests[from..end] {
-        if sender.jobs.is_empty() || sender.jobs[sender.jobs.len() - 1] != request.job {
-            sender.jobs.push(request.job)
-            sender.open.push(0)
+    if carried {
+        for model in 0..models { sender.answers.swap(model, (last - 1) * models + model) }
+        sender.jobs.push(plan.requests[from].job)
+        sender.open.push(open)
+    }
+    sender.from = from
+    sender.slots.clear()
+    for at in from..end {
+        let job = plan.requests[at].job
+        if sender.jobs.is_empty() || sender.jobs[sender.jobs.len() - 1] != job {
+            sender.jobs.push(job)
+            sender.open.push(requests_of_job(plan.requests, at))
+            while sender.answers.len() < sender.jobs.len() * models { sender.answers.push(Answers {}) }
+            let count = if plan.jobs[job] is .Waiting { ask } { plan.sets[ask.set].questions.len() } else { 0 }
+            for model in 0..models { sender.answers[(sender.jobs.len() - 1) * models + model].reset(count) }
         }
         sender.slots.push(sender.jobs.len() - 1)
-        sender.open[sender.jobs.len() - 1] += 1
-    }
-    let wanted = sender.jobs.len() * run.models.len()
-    while sender.answers.len() < wanted { sender.answers.push(Answers {}) }
-    for slot in 0..sender.jobs.len() {
-        if plan.jobs[sender.jobs[slot]] is .Waiting { ask } {
-            let count = plan.sets[ask.set].questions.len()
-            for model in 0..run.models.len() { sender.answers[slot * run.models.len() + model].reset(count) }
-        }
     }
 }
 
@@ -279,7 +282,8 @@ priv fn Sender.settle(mut sender: Sender, run: Run, mut plan: Plan) {
 
 /// Sends every request of the plan and settles the jobs they answer, then
 /// writes the new answers to the cache. After a request fails no more
-/// windows are sent; answers that came back are kept.
+/// windows are sent, from any file: a dead endpoint fails the run once.
+/// Answers that came back are kept.
 pub fn send(run: Run, mut plan: Plan, mut added: Cache.Additions, mut usage: Usage)
     needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc }
     fails { SendError }
@@ -287,7 +291,7 @@ pub fn send(run: Run, mut plan: Plan, mut added: Cache.Additions, mut usage: Usa
     let sender = Sender.new(run)?
     let from = 0
     while from < plan.requests.len() && sender.failed is .None {
-        let end = window_end(plan.requests, from)
+        let end = std.num.min(from + REQUESTS_AT_ONCE, plan.requests.len())
         sender.open_window(run, plan, from, end)
         sender.send_window(run, plan, end, mut added, mut usage)
         sender.settle(run, mut plan)

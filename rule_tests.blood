@@ -40,8 +40,10 @@ test "rejects bad thresholds and answers that aren't yes or no" {
         let rules = try parse_spec(".judgelint/rules/smell.md", content, 0.7, true)
         assert rules is .Err(_)
     }
-    let wrong = try Frontmatter.parse("fail_when: maybe\n", "a.md")
-    assert wrong is .Err(bad) && bad.message() == "a.md: fail_when is yes or no, not \"maybe\""
+    let wrong = try test_spec(".judgelint/rules/a.md", "---\nquestion: Is it?\nfail_when: maybe\n---\n")
+    assert wrong is .Err(bad) && bad.message() == ".judgelint/rules/a.md: fail_when is yes or no, not \"maybe\""
+    // A spec's bullets aren't questions, so what it says of them is never read.
+    assert test_spec("CONVENTIONS.md", "---\nfail_when: maybe\n---\n- **Keep it short.**\n")?.len() == 1
 }
 
 test "an empty file is one range to a rule about the whole file" {

@@ -9,8 +9,14 @@ pub enum BadYaml {
     Syntax { path: str, line: u64, column: u64, detail: str }
     /// The document isn't a mapping.
     NotMapping { path: str }
-    /// A key the mapping doesn't take.
-    UnknownKey { path: str, key: str }
+    /// A key the mapping doesn't take; `known` are those it does.
+    UnknownKey { path: str, key: str, known: Vec<str> }
+    /// A key written twice in one mapping.
+    DuplicateKey { path: str, key: str }
+    /// A tag that asks for a type of its own.
+    Tag { path: str, tag: str }
+    /// A word that isn't one of the few its key takes.
+    UnknownVariant { path: str, found: str, expected: Vec<str> }
     /// A value that isn't what its key takes.
     WrongKind { path: str, key: str, expected: str }
 }
@@ -20,7 +26,10 @@ pub fn BadYaml.message(bad: BadYaml) -> str {
     match bad {
         .Syntax { path, line, column, detail } => "$path: $detail at line $line column $column",
         .NotMapping { path } => "$path: expected a mapping of settings",
-        .UnknownKey { path, key } => "$path: unknown key $key",
+        .UnknownKey { path, key, known } => "$path: unknown field `$key`, expected one of ${std.text.join(known, ", ")}",
+        .DuplicateKey { path, key } => "$path: duplicate mapping key: $key",
+        .Tag { path, tag } => "$path: unsupported tag `$tag`",
+        .UnknownVariant { path, found, expected } => "$path: unknown variant `$found`, expected one of ${std.text.join(expected, ", ")}",
         .WrongKind { path, key, expected } => "$path: $key must be $expected",
     }
 }
@@ -61,7 +70,27 @@ pub fn Fields.parse(text: str, path: str) -> Fields fails { BadYaml } {
     }
     let root = doc.root_id()
     if root is .Some(id) && doc.kind(id) != .Map { fail .NotMapping { path: path.clone() } }
-    Fields { doc, root, path: path.clone() }
+    let fields = Fields { doc, root, path: path.clone() }
+    if root is .Some(id) { fields.refuse_unsafe(id)? }
+    fields
+}
+
+/// The tags YAML itself defines, like `!!str`, as the parser resolves them.
+priv const CORE_TAGS: str = "tag:yaml.org,2002:"
+
+/// Fails if `node` or anything in it has a tag of its own, or a mapping
+/// with a key written twice: neither means what it seems to.
+priv fn Fields.refuse_unsafe(fields: Fields, node: yaml.NodeId) fails { BadYaml } {
+    if fields.doc.tag(node) is .Some(tag) && !std.bytes.starts_with(tag, CORE_TAGS) {
+        fail .Tag { path: fields.path.clone(), tag: std.text.from_utf8_lossy(tag) }
+    }
+    if fields.doc.kind(node) == .Map {
+        let keys = fields.keys(node)
+        for i in 0..keys.len() {
+            if keys[..i].any(|earlier| earlier == keys[i]) { fail .DuplicateKey { path: fields.path.clone(), key: keys[i].clone() } }
+        }
+    }
+    for child in fields.children(node) { fields.refuse_unsafe(child)? }
 }
 
 /// The keys of the mapping at `map`, in order.
@@ -79,14 +108,24 @@ pub fn Fields.keys(fields: Fields, map: yaml.NodeId) -> Vec<str> {
 /// Fails unless every key of the mapping at `map` is one of `known`.
 pub fn Fields.allow_only(fields: Fields, map: yaml.NodeId, known: [str]) fails { BadYaml } {
     for key in move fields.keys(map) {
-        if !known.any({ name => name == key }) { fail .UnknownKey { path: fields.path.clone(), key } }
+        if !known.any({ name => name == key }) { fail .UnknownKey { path: fields.path.clone(), key, known: known.to_vec() } }
     }
 }
 
 /// The value of `key` in the mapping at `map`, unless it's missing or null.
 pub fn Fields.value(fields: Fields, map: Option<yaml.NodeId>, key: str) -> Option<yaml.NodeId> {
-    let node = fields.doc.get(map?, key)?
+    let node = fields.resolved(fields.doc.get(map?, key)?)?
     if fields.doc.is_null(node) { .None } else { .Some(node) }
+}
+
+/// The node an alias stands for, or `node` itself.
+priv fn Fields.resolved(fields: Fields, node: yaml.NodeId) -> Option<yaml.NodeId> {
+    if fields.doc.kind(node) == .Alias { fields.doc.resolve(node) } else { .Some(node) }
+}
+
+/// The failure for `found` at a key that takes one of `expected`.
+pub fn Fields.unknown_variant(fields: Fields, found: str, expected: [str]) -> BadYaml {
+    .UnknownVariant { path: fields.path.clone(), found: found.clone(), expected: expected.to_vec() }
 }
 
 /// The failure for a value at `key` that isn't `expected`.
@@ -104,15 +143,18 @@ pub fn Fields.text(fields: Fields, map: Option<yaml.NodeId>, key: str) -> Option
 /// The number at `key`.
 pub fn Fields.number(fields: Fields, map: Option<yaml.NodeId>, key: str) -> Option<f64> fails { BadYaml } {
     let node = fields.value(map, key)?
-    if !fields.is_plain(node) { fail fields.wrong(key, "a number") }
-    .Some(fields.doc.as_f64(node) ?? fail fields.wrong(key, "a number"))
+    if fields.doc.kind(node) != .Scalar { fail fields.wrong(key, "a number") }
+    // A number in quotes is still the number.
+    let quoted: Option<f64> = if fields.is_plain(node) { .None } else { try std.num.parse_f64(fields.doc.as_str(node) ?? "") }
+    .Some(quoted ?? fields.doc.as_f64(node) ?? fail fields.wrong(key, "a number"))
 }
 
 /// The whole number at `key`.
 pub fn Fields.count(fields: Fields, map: Option<yaml.NodeId>, key: str) -> Option<u64> fails { BadYaml } {
     let node = fields.value(map, key)?
-    if !fields.is_plain(node) { fail fields.wrong(key, "a whole number") }
-    .Some(fields.doc.as_u64(node) ?? fail fields.wrong(key, "a whole number"))
+    if fields.doc.kind(node) != .Scalar { fail fields.wrong(key, "a whole number") }
+    let quoted: Option<u64> = if fields.is_plain(node) { .None } else { try std.num.parse_u64(fields.doc.as_str(node) ?? "") }
+    .Some(quoted ?? fields.doc.as_u64(node) ?? fail fields.wrong(key, "a whole number"))
 }
 
 /// The texts at `key`, written as one value or a list of them.
@@ -123,7 +165,7 @@ pub fn Fields.list(fields: Fields, map: Option<yaml.NodeId>, key: str) -> Option
         .Seq => {
             let items: Vec<str> = []
             for item in fields.children(node) {
-                if fields.doc.kind(item) != .Scalar { fail fields.wrong(key, "text, or a list of texts") }
+                if fields.doc.kind(item) != .Scalar || fields.doc.is_null(item) { fail fields.wrong(key, "text, or a list of texts") }
                 items.push(fields.doc.as_str(item) ?? "")
             }
             .Some(items)
@@ -144,7 +186,7 @@ pub fn Fields.children(fields: Fields, parent: yaml.NodeId) -> Vec<yaml.NodeId> 
     let found: Vec<yaml.NodeId> = []
     let cur = fields.doc.first_child(parent)
     while cur is .Some(node) {
-        found.push(node)
+        found.push(fields.resolved(node) ?? node)
         cur = fields.doc.next_child(parent, node)
     }
     found

@@ -249,7 +249,7 @@ priv fn settings_from_mapping(fields: Fields, entry: yaml.NodeId) -> ModelSettin
     fields.allow_only(entry, MODEL_KEYS)?
     let at: Option<yaml.NodeId> = .Some(entry)
     let protocol: Option<Protocol> = match fields.text(at, "protocol")? {
-        .Some(name) => .Some(Protocol.from_name(name) ?? fail fields.wrong("protocol", "system_one or decisions")),
+        .Some(name) => .Some(Protocol.from_name(name) ?? fail fields.unknown_variant(name, ["system_one", "decisions"])),
         .None => .None,
     }
     ModelSettings {

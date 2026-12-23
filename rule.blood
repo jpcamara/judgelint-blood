@@ -83,6 +83,14 @@ pub enum Asks {
     Convention { text: str }
 }
 
+/// The answer that fails a rule, as its frontmatter gives it.
+pub enum FailWhen {
+    Yes
+    No
+    /// Something else, which a rule made from it refuses; `found` is it, as JSON.
+    Neither { found: str }
+}
+
 /// A spec's or rule file's frontmatter, and what a spec's bullet adds.
 pub struct Frontmatter {
     id: Option<str> = .None
@@ -90,7 +98,7 @@ pub struct Frontmatter {
     convention: Option<str> = .None
     yes_means: Option<str> = .None
     no_means: Option<str> = .None
-    fail_when_yes: Option<bool> = .None
+    fail_when: Option<FailWhen> = .None
     scope: Option<Scope> = .None
     paths: Option<Vec<str>> = .None
     excludes: Option<Vec<str>> = .None
@@ -144,26 +152,26 @@ priv fn scope_of(fields: Fields) -> Option<Scope> fails { BadYaml } {
             "window" => .Some(.Window),
             "file" => .Some(.File),
             "directory" => .Some(.Directory),
-            _ => fail fields.wrong("scope", "window, file or directory"),
+            _ => fail fields.unknown_variant(name, ["window", "file", "directory"]),
         }
     }
     let cohort = fields.text(fields.root, "cohort")? ?? return .None
     match cohort {
         "by_file" => .Some(.File),
         "by_directory" => .Some(.Directory),
-        _ => fail fields.wrong("cohort", "by_file or by_directory"),
+        _ => fail fields.unknown_variant(cohort, ["by_file", "by_directory"]),
     }
 }
 
-/// Whether yes is the failing answer. YAML may read yes and no as booleans.
-priv fn fail_when_of(fields: Fields) -> Option<bool> fails { RuleError } {
+/// The failing answer. YAML may read yes and no as booleans.
+priv fn fail_when_of(fields: Fields) -> Option<FailWhen> {
     let node = fields.value(fields.root, "fail_when")?
-    if fields.is_plain(node) && fields.doc.as_bool(node) is .Some(flag) { return .Some(flag) }
+    if fields.is_plain(node) && fields.doc.as_bool(node) is .Some(flag) { return .Some(if flag { .Yes } else { .No }) }
     let word = if fields.doc.kind(node) == .Scalar { fields.doc.as_str(node) ?? "" } else { "" }
-    if word == "yes" || word == "no" { return .Some(word == "yes") }
+    if word == "yes" || word == "no" { return .Some(if word == "yes" { .Yes } else { .No }) }
     let found = std.bytes.Bytes.new()
     fields.push_json(node, mut found)
-    fail .BadFailWhen { source: fields.path.clone(), found: found.to_str() ?? "" }
+    .Some(.Neither { found: found.to_str() ?? "" })
 }
 
 /// Everything in the frontmatter but `fail_when`.
@@ -173,7 +181,7 @@ priv fn frontmatter_settings(fields: Fields) -> Frontmatter fails { BadYaml } {
     let severity: Option<Severity> = match fields.text(at, "severity")? {
         .Some("error") => .Some(.Error),
         .Some("warning") => .Some(.Warning),
-        .Some(_) => fail fields.wrong("severity", "error or warning"),
+        .Some(other) => fail fields.unknown_variant(other, ["error", "warning"]),
         .None => .None,
     }
     Frontmatter {
@@ -196,7 +204,7 @@ priv fn frontmatter_settings(fields: Fields) -> Frontmatter fails { BadYaml } {
 pub fn Frontmatter.parse(yaml: str, path: str) -> Frontmatter fails { RuleError } {
     let fields = Fields.parse(yaml, path) catch { bad => fail .Yaml { bad } }
     let data = frontmatter_settings(fields) catch { bad => fail .Yaml { bad } }
-    data.fail_when_yes = fail_when_of(fields)?
+    data.fail_when = fail_when_of(fields)
     data
 }
 
@@ -279,7 +287,13 @@ pub fn Rule.new(
     }
     let question = nonblank(std.mem.take(mut data.question))
     let convention = nonblank(std.mem.take(mut data.convention))
-    let fail_when_yes = data.fail_when_yes ?? true
+    if question.is_none() && convention.is_none() { fail .NeedsQuestion { source: source.clone() } }
+    let fail_when_yes = match std.mem.take(mut data.fail_when) {
+        .None => true,
+        .Some(.Yes) => true,
+        .Some(.No) => false,
+        .Some(.Neither { found }) => fail .BadFailWhen { source: source.clone(), found },
+    }
     let threshold = data.threshold ?? default_threshold
     if !(threshold > 0.0 && threshold <= 1.0) { fail .BadThreshold { source: source.clone() } }
     let message = nonblank(std.mem.take(mut data.message)) ?? first_paragraph(body) ?? question.clone()
