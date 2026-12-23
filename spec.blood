@@ -24,10 +24,12 @@ priv struct Split {
     body: u64
 }
 
+/// A byte that marks emphasis in Markdown.
 priv fn is_emphasis(b: u8) -> bool {
     b == '*' || b == '_'
 }
 
+/// A space or a tab.
 priv fn is_blank(b: u8) -> bool {
     b == ' ' || b == '\t'
 }
@@ -37,6 +39,7 @@ priv fn is_slug_byte(b: u8) -> bool {
     std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b)
 }
 
+/// A byte of a word: a letter, a digit or `_`.
 priv fn is_word_byte(b: u8) -> bool {
     std.text.is_ascii_alnum(b) || b == '_'
 }
@@ -184,6 +187,8 @@ priv fn BulletReader.continuation(mut reader: BulletReader, trimmed: str, mut bu
     }
 }
 
+/// Reads one line of a spec: a fence, a line of an example, a bullet or
+/// more of one.
 priv fn BulletReader.line(mut reader: BulletReader, line: str, number: u64) {
     let trimmed = line.trim()
     if line.trim_start_view().starts_with("```") {

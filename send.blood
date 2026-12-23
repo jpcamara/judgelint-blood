@@ -9,7 +9,7 @@ namespace judgelint
 /// How many requests are out at once, across every file. A window is as
 /// many: each request holds its body, so this bounds what a run of any size
 /// keeps in memory, and how many are sent after one fails.
-priv const REQUESTS_AT_ONCE: u64 = 32
+pub const REQUESTS_AT_ONCE: u64 = 32
 
 /// How many tasks make windows ready for the one that sends. Two keep
 /// ahead of it. Each holds a window that's ready and one it's making.

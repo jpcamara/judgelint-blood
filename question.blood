@@ -94,6 +94,7 @@ priv fn question_as_written(rule: Rule, text: str, lines: Lines, changed: Option
     "$asked Answer yes only when $scope, not when the question doesn't apply."
 }
 
+/// What the model is told to decide, for each kind of question.
 priv fn instructions_for(rule: Rule, lines: Lines, kind: QuestionKind, changed: Option<Vec<u64>>) -> str {
     match kind {
         .Excuse => {

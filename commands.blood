@@ -90,6 +90,7 @@ priv struct Asking {
     priv no_labels: Option<AskError> = .None
 }
 
+/// A client for each of the config's models, and its cache label.
 priv fn Asking.new(config: Config) -> Asking needs { std.sys.Env } {
     let clients: Vec<Client> = []
     for endpoint in config.models {

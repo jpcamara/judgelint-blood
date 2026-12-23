@@ -267,6 +267,7 @@ priv fn is_present(value: std.json.Cursor) -> bool fails { std.json.Bad } {
     }
 }
 
+/// The message in an error response that is one JSON object, cut short.
 priv fn detail_of(body: [u8]) -> Option<str> fails { std.json.Bad } {
     let root = std.json.Cursor.new(body)
     let whole = root

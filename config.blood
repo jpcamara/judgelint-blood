@@ -64,6 +64,7 @@ pub fn Unset.message(unset: Unset) -> str {
     "Set ${unset.name} (used in ${unset.used_in})"
 }
 
+/// Whether `b` can be in an environment variable's name, or start one.
 priv fn is_name_byte(b: u8, first: bool) -> bool {
     b == '_' || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (!first && b >= '0' && b <= '9')
 }
@@ -247,6 +248,7 @@ priv fn provider_options(fields: Fields, entry: yaml.NodeId) -> Vec<JsonMember> 
     found
 }
 
+/// A model's settings, from its mapping in the config.
 priv fn settings_from_mapping(fields: Fields, entry: yaml.NodeId) -> ModelSettings fails { BadYaml } {
     fields.allow_only(entry, MODEL_KEYS)?
     let at: Option<yaml.NodeId> = .Some(entry)
@@ -333,6 +335,8 @@ priv fn limit(own: Option<u64>, preset: Option<u64>, fallback: u64, key: str) ->
     n
 }
 
+/// The endpoint a model's settings name, with its preset filling in what
+/// they leave out.
 priv fn endpoint_from_settings(move settings: ModelSettings) -> Endpoint needs { std.sys.Env } fails { ConfigError } {
     let provider = settings.provider.clone() ?? "custom"
     let found = Preset.find(provider)
@@ -426,6 +430,7 @@ priv struct FileSettings {
     max_cost_usd: Option<f64>
 }
 
+/// The config file's own keys.
 priv fn file_settings(fields: Fields) -> FileSettings fails { BadYaml } {
     if fields.root is .Some(root) { fields.allow_only(root, ["models", "threshold", "ignore", "max_cost_usd"])? }
     FileSettings {

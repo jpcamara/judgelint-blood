@@ -33,6 +33,7 @@ priv struct Tally {
     priv excused: u64 = 0
 }
 
+/// Counts the verdicts by status.
 priv fn Tally.of(verdicts: [Verdict]) -> Tally {
     let tally = Tally {}
     for verdict in verdicts {
@@ -83,6 +84,7 @@ priv struct RuleJson {
     priv message: Vec<u8>
 }
 
+/// The JSON every finding of `rule` starts with, and its message.
 priv fn RuleJson.of(rule: Rule) -> RuleJson {
     let head = std.bytes.Bytes.new()
     head.push_str("      \"rule\": ")
@@ -144,6 +146,7 @@ priv fn place_of(verdict: Verdict) -> str {
     if verdict.lines is .Some(lines) { "${lines.first}-${lines.last}" } else { "" }
 }
 
+/// A verdict's probability to two places, or a dash when it has none.
 priv fn probability_of(verdict: Verdict) -> str {
     if verdict.probability is .Some(p) { std.text.fmt_f64_fixed_ties_even(p, 2) } else { "  - " }
 }

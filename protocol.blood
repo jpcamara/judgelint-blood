@@ -263,6 +263,7 @@ priv fn text_at(value: Option<std.json.Cursor>) -> Option<str> {
     found?
 }
 
+/// Whether the model declined to answer.
 priv fn is_refusal(answer: Option<std.json.Cursor>) -> bool {
     text_at(member(answer, "type")) == .Some("refusal")
 }

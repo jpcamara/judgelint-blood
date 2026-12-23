@@ -118,8 +118,11 @@ pub fn run(args: [std.bytes.Bytes]) -> u8
     }
 }
 
+/// Runs judgelint on the machine it's started on. Models on this machine
+/// are reached over plain http, and a connection stays open to a host for
+/// each request in flight.
 pub fn main() -> u8 {
-    let allowed = http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true).with_max_idle_per_host(32)
+    let allowed = http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true).with_max_idle_per_host(REQUESTS_AT_ONCE)
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         provide { http.DnsLookup, http.Client.Reactor(allowed) } { run(std.os.args_bytes().view_of()) }
     }

@@ -246,8 +246,8 @@ priv fn TreeWalk.list(mut walk: TreeWalk, on_disk: str, prefix: str, depth: u64)
         if kind != .File && kind != .Dir { continue }
         let path = "$prefix${entry.name}"
         walk.found.push(Entry { path: path.clone(), is_dir: kind == .Dir })
-        let enters = kind == .Dir && (walk.follow_links || !linked) && (walk.max_depth ?? std.u64.MAX) > depth
-        if enters { walk.enter(below, "$path/", depth + 1) }
+        let deeper = if walk.max_depth is .Some(most) { depth < most } else { true }
+        if kind == .Dir && deeper && (walk.follow_links || !linked) { walk.enter(below, "$path/", depth + 1) }
     }
 }
 

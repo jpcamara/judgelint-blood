@@ -342,6 +342,7 @@ pub fn Fields.push_json(fields: Fields, node: yaml.NodeId, mut out: std.bytes.By
     }
 }
 
+/// Appends a scalar as the JSON value its YAML reads as.
 priv fn Fields.push_scalar_json(fields: Fields, node: yaml.NodeId, mut out: std.bytes.Bytes) {
     match fields.plain(node) {
         .Null => out.push_str("null"),

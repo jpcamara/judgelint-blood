@@ -72,6 +72,7 @@ pub fn changed_share(spread: [f64], places: [ChoiceOption], lines: [u64]) -> f64
     if total > 0.0 { on_lines / total } else { 1.0 }
 }
 
+/// The mean of `values`, which aren't empty.
 priv fn mean(values: [f64]) -> f64 {
     let sum = 0.0
     for value in values { sum += value }

@@ -147,11 +147,14 @@ priv fn index_store(store: std.os.Fd, length: u64) -> Option<(Vec<Cache.Entry>, 
     .Some((index, at))
 }
 
+/// Whether `path` is a symbolic link.
 priv fn is_link(path: str) -> bool needs { std.sys.Fs } {
     let found: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
     found is .Some(entry) && entry.kind == .Symlink
 }
 
+/// Refuses a cache file that is a link, or whose directory is one: it
+/// could write wherever the link points.
 priv fn refuse_link(path: str) needs { std.sys.Fs } fails { CacheError } {
     if is_link(path) { fail .Link { path: path.clone() } }
     let dir = std.path.parent(path) ?? ""

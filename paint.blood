@@ -37,6 +37,7 @@ pub struct Paint {
     pub on: bool
 }
 
+/// Whether the environment sets `name` to something.
 priv fn env_is_set(name: str) -> bool needs { std.sys.Env } {
     if std.sys.Env.var(name) is .Some(value) { !value.is_empty() } else { false }
 }
@@ -57,10 +58,12 @@ pub fn Paint.call(paint: Paint, text: str, style: Style) -> str {
     if paint.on { "\x1b[${style.code()}m$text\x1b[0m" } else { text.clone() }
 }
 
+/// Whether `c` is a control character other than a tab.
 priv fn is_control(c: u32) -> bool {
     c != '\t' && (c < 0x20 || (c >= 0x7f && c <= 0x9f))
 }
 
+/// Whether `text` holds a control character other than a tab.
 priv fn has_control(text: str) -> bool {
     for c in text.chars() {
         if is_control(c) { return true }

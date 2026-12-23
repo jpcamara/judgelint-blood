@@ -99,6 +99,7 @@ pub fn utf8_paths(move out: Vec<u8>) -> str fails { ChangeError } {
     fail .PathNotUtf8 { shown: "" }
 }
 
+/// What git prints for `args`, when every path in it is UTF-8.
 priv fn git_paths(git: Git, args: [str]) -> str needs { std.sys.Process } fails { ChangeError } {
     utf8_paths(git.output(args) catch { bad => fail .Git { bad } })?
 }

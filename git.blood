@@ -166,6 +166,7 @@ pub fn Commit.new(git: Git, reference: str) -> Commit needs { std.sys.Process } 
     Commit { reference: reference.clone(), git: git.clone(), files }
 }
 
+/// Whether the commit has a regular file at `path`.
 priv fn Commit.has(commit: Commit, path: str) -> bool {
     (try commit.files.binary_search(path)) is .Ok(_)
 }
