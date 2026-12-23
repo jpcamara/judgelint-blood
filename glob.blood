@@ -1,0 +1,96 @@
+/// Patterns that rules match paths against. `*` stays within a directory,
+/// `**/` spans any number of them, and `{a,b}` alternates. Wildcards don't
+/// match names that start with a dot.
+namespace judgelint
+
+/// A pattern that can't be read.
+pub struct BadPattern {
+    pub pattern: str
+}
+
+/// What the user is told.
+pub fn BadPattern.message(bad: BadPattern) -> str {
+    "Bad pattern ${bad.pattern}"
+}
+
+/// One pattern, and whether it names a dotted part and so can match a
+/// hidden path.
+priv struct Pattern {
+    priv text: str
+    priv dotted: bool
+}
+
+/// A list of patterns to match paths against.
+pub struct Patterns {
+    priv patterns: Vec<Pattern>
+}
+
+/// Whether `path` has a part that starts with a dot.
+pub fn is_hidden(path: str) -> bool {
+    for part in path.split("/") {
+        if part.starts_with(".") && part != "." && part != ".." { return true }
+    }
+    false
+}
+
+/// Whether every `[` and `{` in `pattern` is closed and no escape dangles.
+priv fn is_well_formed(pattern: str) -> bool {
+    let depth: u64 = 0
+    let i = 0
+    while i < pattern.len() {
+        match pattern.byte(i) {
+            '\\' => {
+                if i + 1 == pattern.len() { return false }
+                i += 1
+            },
+            '[' => {
+                // A `]` right after the opening, or after a negation, is a member.
+                let at = i + 1
+                if at < pattern.len() && (pattern.byte(at) == '!' || pattern.byte(at) == '^') { at += 1 }
+                if at < pattern.len() && pattern.byte(at) == ']' { at += 1 }
+                while at < pattern.len() && pattern.byte(at) != ']' { at += 1 }
+                if at == pattern.len() { return false }
+                i = at
+            },
+            '{' => depth += 1,
+            '}' => {
+                if depth == 0 { return false }
+                depth -= 1
+            },
+            _ => (),
+        }
+        i += 1
+    }
+    depth == 0
+}
+
+/// The patterns in `raw`, in order.
+pub fn Patterns.new(move raw: Vec<str>) -> Patterns fails { BadPattern } {
+    let patterns = Vec.with_capacity<Pattern>(raw.len())
+    for text in move raw {
+        if !is_well_formed(text) { fail BadPattern { pattern: text } }
+        let dotted = is_hidden(text)
+        patterns.push(Pattern { text, dotted })
+    }
+    Patterns { patterns }
+}
+
+/// Whether there are no patterns.
+pub fn Patterns.is_empty(patterns: Patterns) -> bool {
+    patterns.patterns.is_empty()
+}
+
+/// The patterns as they were written.
+pub fn Patterns.to_raw(patterns: Patterns) -> Vec<str> {
+    [p.text.clone() for p in patterns.patterns]
+}
+
+/// Whether any pattern matches `path`. A hidden path is matched only by a
+/// pattern that names a dotted part.
+pub fn Patterns.is_match(patterns: Patterns, path: str) -> bool {
+    let hidden = is_hidden(path)
+    for p in patterns.patterns {
+        if (p.dotted || !hidden) && walk.glob_at(p.text, 0, path, 0, .Sensitive) { return true }
+    }
+    false
+}

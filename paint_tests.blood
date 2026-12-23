@@ -1,0 +1,36 @@
+/// Tests for terminal colors and for escaping what is printed.
+namespace judgelint
+
+test "control characters and workflow commands are escaped" {
+    assert clean("app/a.rb\tok") == "app/a.rb\tok"
+    assert clean("a\n::error::forged\x1b[31m") == "a\\n::error::forged\\u{1b}[31m"
+    assert clean("::error::forged.rb") == "\\::error::forged.rb"
+    assert clean(" ::warning::x") == " \\::warning::x"
+    assert clean("bad ##[error]forged") == "bad #\\#[error]forged"
+    assert clean("##vso[task.uploadfile]/etc/passwd") == "#\\#vso[task.uploadfile]/etc/passwd"
+    assert clean("a ###teamcity[") == "a #\\#\\#teamcity["
+    assert clean("issue #12") == "issue #12"
+    assert clean("lib/a::b.rb") == "lib/a::b.rb"
+}
+
+test "colors follow the stream unless the environment says otherwise" {
+    provide { std.sys.Env.Test } {
+        assert Paint.for_stream(true).on
+        assert !Paint.for_stream(false).on
+        std.sys.Env.Test.set("FORCE_COLOR", "1")
+        assert Paint.for_stream(false).on
+        std.sys.Env.Test.set("FORCE_COLOR", "0")
+        assert !Paint.for_stream(false).on
+        std.sys.Env.Test.set("FORCE_COLOR", "1")
+        std.sys.Env.Test.set("TERM", "dumb")
+        assert !Paint.for_stream(true).on
+        std.sys.Env.Test.unset("TERM")
+        std.sys.Env.Test.set("NO_COLOR", "1")
+        assert !Paint.for_stream(true).on
+    }
+}
+
+test "paint wraps text in its style only when it is on" {
+    assert Paint { on: true }.call("x", .BoldRed) == "\x1b[1;31mx\x1b[0m"
+    assert Paint { on: false }.call("x", .BoldRed) == "x"
+}

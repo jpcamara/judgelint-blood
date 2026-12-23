@@ -1,0 +1,109 @@
+/// Colors for a terminal. They're on when the stream is a terminal, unless
+/// NO_COLOR is set or TERM is dumb. FORCE_COLOR turns them on anywhere, so
+/// piped output can be colored too. With colors off, text passes through
+/// unchanged.
+namespace judgelint
+
+/// A way to show text on a terminal.
+@derive(Copy, Eq)
+pub enum Style {
+    Bold
+    Dim
+    Red
+    Green
+    Yellow
+    Cyan
+    BoldRed
+    BoldGreen
+}
+
+/// The style's SGR parameters.
+pub fn Style.code(style: Style) -> str {
+    match style {
+        .Bold => "1",
+        .Dim => "2",
+        .Red => "31",
+        .Green => "32",
+        .Yellow => "33",
+        .Cyan => "36",
+        .BoldRed => "1;31",
+        .BoldGreen => "1;32",
+    }
+}
+
+/// Whether one stream's output is colored.
+@derive(Copy, Eq)
+pub struct Paint {
+    pub on: bool
+}
+
+priv fn env_is_set(name: str) -> bool needs { std.sys.Env } {
+    if std.sys.Env.var(name) is .Some(value) { !value.is_empty() } else { false }
+}
+
+/// The paint for a stream that is or isn't a terminal.
+pub fn Paint.for_stream(tty: bool) -> Paint needs { std.sys.Env } {
+    if env_is_set("NO_COLOR") || std.sys.Env.var("TERM") == .Some("dumb") {
+        return Paint { on: false }
+    }
+    if env_is_set("FORCE_COLOR") && std.sys.Env.var("FORCE_COLOR") != .Some("0") {
+        return Paint { on: true }
+    }
+    Paint { on: tty }
+}
+
+/// `text` in `style`, or as it is when colors are off.
+pub fn Paint.call(paint: Paint, text: str, style: Style) -> str {
+    if paint.on { "\x1b[${style.code()}m$text\x1b[0m" } else { text.clone() }
+}
+
+priv fn is_control(c: u32) -> bool {
+    c != '\t' && (c < 0x20 || (c >= 0x7f && c <= 0x9f))
+}
+
+priv fn has_control(text: str) -> bool {
+    for c in text.chars() {
+        if is_control(c) { return true }
+    }
+    false
+}
+
+/// Whether a CI system could read a command from a line holding `text`.
+priv fn has_command(text: str) -> bool {
+    text.trim_start().starts_with("::") || text.contains("##")
+}
+
+/// `text` with control characters escaped, for text from a file name, a
+/// repository or an endpoint: a newline or an escape sequence in it could
+/// otherwise forge a line of output. So could a CI command: GitHub Actions
+/// reads one from a line that starts with `::` or holds `##[`, Azure
+/// Pipelines from `##vso[` and TeamCity from `##teamcity[`. A leading `::`
+/// gets a backslash, and so does each `#` after another.
+pub fn clean(text: str) -> str {
+    if !has_command(text) && !has_control(text) {
+        return text.clone()
+    }
+    let cleaned = std.bytes.Bytes.with_capacity(text.len() + 8)
+    let after_hash = false
+    for c in text.chars() {
+        if is_control(c) {
+            match c {
+                '\n' => cleaned.push_str("\\n"),
+                '\r' => cleaned.push_str("\\r"),
+                _ => {
+                    cleaned.push_str("\\u{")
+                    cleaned.push_hex(c.to_u64(), 0, .Lower)
+                    cleaned.push_byte('}')
+                },
+            }
+            after_hash = false
+        } else {
+            if c == '#' && after_hash { cleaned.push_byte('\\') }
+            cleaned.push_scalar(c)
+            after_hash = c == '#'
+        }
+    }
+    let out = cleaned.to_str() ?? text.clone()
+    let lead = out.len() - out.trim_start().len()
+    if out[lead..].starts_with("::") { "${out[..lead]}\\${out[lead..]}" } else { out }
+}
