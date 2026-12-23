@@ -1,0 +1,69 @@
+/// Requests and input tokens across a run, and what they cost. Decision
+/// models bill input only, so input tokens are the cost.
+namespace judgelint
+
+/// What a run has asked of its models so far.
+pub struct Usage {
+    requests: u64 = 0
+    input_tokens: u64 = 0
+    priv cost: f64 = 0.0
+    /// A request had neither a cost nor a price, so the run's cost is unknown.
+    priv unpriced: bool = false
+}
+
+/// 1234567 as "1,234,567".
+pub fn delimit(number: u64) -> str {
+    let digits = "$number"
+    let out = ""
+    for at in 0..digits.len() {
+        if at > 0 && (digits.len() - at) % 3 == 0 { out.push(",") }
+        out.push(digits[at..at + 1])
+    }
+    out
+}
+
+/// A number in the response's `usage`, when there is one.
+priv fn usage_number(response: [u8], name: str) -> Option<f64> {
+    let found: Option<Option<f64>> = try {
+        let root = std.json.Cursor.new(response)
+        let usage = root.get_field("usage")? ?? return .None
+        if usage.kind()? != .Object { return .None }
+        let value = usage.get_field(name)? ?? return .None
+        if value.kind()? == .Number { .Some(value.as_f64()?) } else { .None }
+    }
+    found?
+}
+
+/// Counts an answered request. OpenRouter reports each request's cost; for
+/// the rest it's tokens times the model's price. A request with neither
+/// makes the run's cost unknown. `response` is JSON known to be an object.
+pub fn Usage.record(mut usage: Usage, response: [u8], price_per_million: Option<f64>) {
+    let reported = usage_number(response, "input_tokens") ?? 0.0
+    // A count below zero, or that isn't a number, is none; one past what fits is the most that does.
+    let tokens = if reported >= 18446744073709551615.0 { std.u64.MAX } else if reported > 0.0 { reported.to_u64() } else { 0 }
+    usage.requests += 1
+    usage.input_tokens += tokens
+    if usage_number(response, "cost") is .Some(cost) {
+        usage.cost += cost
+    } else if price_per_million is .Some(price) {
+        usage.cost += tokens.to_f64() * price / 1_000_000.0
+    } else {
+        usage.unpriced = true
+    }
+}
+
+/// The run's cost, to a millionth of a dollar, when every request had one.
+pub fn Usage.cost_usd(usage: Usage) -> Option<f64> {
+    if usage.unpriced { .None } else { .Some((usage.cost * 1e6).round() / 1e6) }
+}
+
+/// The run's requests, tokens and cost, for the last line of a run.
+pub fn Usage.line(usage: Usage) -> str {
+    let cost = if usage.cost_usd() is .Some(usd) {
+        "$$${std.text.fmt_f64_fixed_ties_even(usd, 4)}"
+    } else {
+        "cost unknown (no price for a model)"
+    }
+    let noun = if usage.requests == 1 { "request" } else { "requests" }
+    "judgelint: ${usage.requests} $noun, ${delimit(usage.input_tokens)} input tokens, $cost"
+}

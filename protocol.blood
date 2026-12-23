@@ -128,3 +128,316 @@ pub fn Protocol.push_question(protocol: Protocol, mut out: std.bytes.Bytes, ques
         .Decisions => push_decision(mut out, question),
     }
 }
+
+/// Where one question's probabilities are in a list of answers.
+@derive(Copy, Eq)
+priv struct Span {
+    at: u32
+    count: u32
+}
+
+/// Answers to a list of questions, by the question's place in it. An answer
+/// is the probability of yes, or a choice's probability for each of its
+/// options, in order. A question has none when the model refused it, or
+/// hasn't been asked.
+pub struct Answers {
+    priv spans: Vec<Option<Span>> = []
+    priv values: Vec<f64> = []
+}
+
+/// Room for `count` questions, none answered.
+pub fn Answers.with_len(count: u64) -> Answers {
+    Answers { spans: Vec.filled(count, .None), values: [] }
+}
+
+pub fn Answers.len(answers: Answers) -> u64 {
+    answers.spans.len()
+}
+
+/// Forgets every question, keeping the room.
+pub fn Answers.clear(mut answers: Answers) {
+    answers.spans.clear()
+    answers.values.clear()
+}
+
+/// Adds the next question, answered with `values`, or unanswered.
+pub fn Answers.push(mut answers: Answers, values: Option<[f64]>) {
+    answers.spans.push(.None)
+    if values is .Some(given) { answers.set(answers.spans.len() - 1, given) }
+}
+
+/// Answers question `at` with `values`.
+pub fn Answers.set(mut answers: Answers, at: u64, values: [f64]) {
+    answers.spans[at] = .Some(Span { at: answers.values.len().to_u32(), count: values.len.to_u32() })
+    for value in values { answers.values.push(value) }
+}
+
+/// Question `at`'s probabilities, when it has an answer.
+pub fn Answers.get(answers: Answers, at: u64) -> Option<[f64]> {
+    if at >= answers.spans.len() { return .None }
+    let span = answers.spans[at]?
+    .Some(answers.values[span.at.to_u64()..span.at.to_u64() + span.count.to_u64()])
+}
+
+/// `value` as a probability: a number from 0 to 1, give or take rounding.
+priv fn probability(value: f64) -> Option<f64> {
+    if value.is_finite() && value >= -1e-6 && value <= 1.0 + 1e-6 { .Some(value.clamp(0.0, 1.0)) } else { .None }
+}
+
+/// A choice's probabilities add up to one, give or take rounding.
+priv fn adds_up(values: [f64]) -> bool {
+    let sum: f64 = 0.0
+    for value in values { sum += value }
+    sum >= 0.95 && sum <= 1.05
+}
+
+/// Whether a cached answer fits the question as one from the model would:
+/// every value a probability, and a choice's adding up to one.
+pub fn Question.is_answered_by(question: Question, values: [f64]) -> bool {
+    for value in values {
+        if probability(value).is_none() { return false }
+    }
+    match question.form {
+        .YesNo { .. } => values.len == 1,
+        .Choice { options } => values.len == options.len() && adds_up(values),
+    }
+}
+
+/// An answer that can't be read. `shown` is the start of what came instead.
+pub enum BadAnswer {
+    NoAnswers { shown: str }
+    NoYesNo { key: str, shown: str }
+    NoChoice { key: str, shown: str }
+    MalformedChoice { key: str, shown: str }
+}
+
+/// What the user is told.
+pub fn BadAnswer.message(bad: BadAnswer) -> str {
+    match bad {
+        .NoAnswers { shown } => "Response has no answers: $shown",
+        .NoYesNo { key, shown } => "No yes/no answer for $key: $shown",
+        .NoChoice { key, shown } => "No choice answer for $key: $shown",
+        .MalformedChoice { key, shown } => "Malformed choice answer for $key: $shown",
+    }
+}
+
+/// The first `limit` characters of `text`.
+pub fn first_chars(text: str, limit: u64) -> str {
+    let end: u64 = 0
+    for _ in 0..limit {
+        if end == text.len() { break }
+        end += std.text.scalar_len(text.byte(end))
+    }
+    text[..end].clone()
+}
+
+/// The start of a JSON value, written compactly, or "nothing" when there is none.
+priv fn shown(value: Option<std.json.Cursor>) -> str {
+    let at = value ?? return "nothing"
+    let compact: Option<str> = try { std.json.encode(at.decode<std.json.Value>()?) }
+    first_chars(compact ?? "", 200)
+}
+
+/// The member `name` of `value`, when `value` is an object that has one.
+priv fn member(value: Option<std.json.Cursor>, name: str) -> Option<std.json.Cursor> {
+    let at = value?
+    let found: Option<Option<std.json.Cursor>> = try {
+        if at.kind()? == .Object { at.get_field(name)? } else { .None }
+    }
+    found?
+}
+
+/// The number at `value`, when there is one there.
+priv fn number(value: Option<std.json.Cursor>) -> Option<f64> {
+    let at = value?
+    let found: Option<Option<f64>> = try { if at.kind()? == .Number { .Some(at.as_f64()?) } else { .None } }
+    found?
+}
+
+/// The text at `value`, when there is some there.
+priv fn text_at(value: Option<std.json.Cursor>) -> Option<str> {
+    let at = value?
+    let found: Option<Option<str>> = try { if at.kind()? == .Str { .Some(at.as_str()?) } else { .None } }
+    found?
+}
+
+priv fn is_refusal(answer: Option<std.json.Cursor>) -> bool {
+    text_at(member(answer, "type")) == .Some("refusal")
+}
+
+/// Adds a yes/no question's answer, read from `field` of `answer`.
+priv fn push_yes(mut into: Answers, answer: Option<std.json.Cursor>, field: str, question: Question) fails { BadAnswer } {
+    if is_refusal(answer) { return into.push(.None) }
+    let read: Option<f64> = if number(member(answer, field)) is .Some(value) { probability(value) } else { .None }
+    let yes = read ?? fail .NoYesNo { key: question.key.clone(), shown: shown(answer) }
+    into.push(.Some([yes]))
+}
+
+/// The probability `probabilities` gives the option `name`: in System One an
+/// object by option, in Decisions a list of {value, probability}. An option
+/// left out has no chance.
+priv fn option_probability(protocol: Protocol, probabilities: std.json.Cursor, name: str) -> Option<f64> {
+    match protocol {
+        .SystemOne => {
+            let given = member(.Some(probabilities), name) ?? return .Some(0.0)
+            probability(number(.Some(given))?)
+        },
+        .Decisions => {
+            // The last entry for a value is the one that counts.
+            let found: Option<f64> = .Some(0.0)
+            let entries = probabilities
+            while (entries.next_elem() ?? .None) is .Some(entry) {
+                if (text_at(member(.Some(entry), "value")) ?? "") != name { continue }
+                found = if number(member(.Some(entry), "probability")) is .Some(value) { probability(value) } else { .None }
+            }
+            found
+        },
+    }
+}
+
+/// Adds a choice's answer: a probability for each of the question's options.
+priv fn push_choice(mut into: Answers, protocol: Protocol, answer: Option<std.json.Cursor>, question: Question, options: [ChoiceOption])
+    fails { BadAnswer } {
+    if is_refusal(answer) { return into.push(.None) }
+    let wanted: std.json.Kind = match protocol {
+        .SystemOne => .Object,
+        .Decisions => .Array,
+    }
+    let probabilities = member(answer, "probabilities")
+    let kind: Option<std.json.Kind> = if probabilities is .Some(at) { try at.kind() } else { .None }
+    if kind != .Some(wanted) { fail .NoChoice { key: question.key.clone(), shown: shown(answer) } }
+    let given = probabilities ?? fail .NoChoice { key: question.key.clone(), shown: shown(answer) }
+    let values = Vec.with_capacity<f64>(options.len)
+    for option in options {
+        // What's there must be a probability, and they must add up to one.
+        let value = option_probability(protocol, given, option.name)
+            ?? fail .MalformedChoice { key: question.key.clone(), shown: shown(answer) }
+        values.push(value)
+    }
+    if !adds_up(values) { fail .MalformedChoice { key: question.key.clone(), shown: shown(answer) } }
+    into.push(.Some(values))
+}
+
+/// The name a Decisions answer carries, or none.
+priv fn answer_name(answer: std.json.Cursor) -> str {
+    text_at(member(.Some(answer), "name")) ?? ""
+}
+
+/// Where the answer to `question` is in a Decisions list: the one with its
+/// name, or else the next unnamed one. `taken` counts the unnamed answers
+/// given out.
+priv fn decision_index(answers: std.json.Cursor, question: Question, mut taken: u64) -> Option<u64> {
+    let entries = answers
+    let at: u64 = 0
+    let unnamed: u64 = 0
+    let next: Option<u64> = .None
+    while (entries.next_elem() ?? .None) is .Some(entry) {
+        let name = answer_name(entry)
+        if name == question.key { return .Some(at) }
+        if name.is_empty() {
+            if unnamed == taken { next = .Some(at) }
+            unnamed += 1
+        }
+        at += 1
+    }
+    if next.is_some() { taken += 1 }
+    next
+}
+
+/// The answer to `question` in a Decisions list.
+priv fn decision_for(answers: std.json.Cursor, question: Question, mut taken: u64) -> Option<std.json.Cursor> {
+    let at = decision_index(answers, question, mut taken)?
+    try answers.index(at)
+}
+
+/// Reads each question's answer from a response into `into`, in order, with
+/// none for a refusal. `data` is JSON known to be well formed.
+pub fn Protocol.read_answers(protocol: Protocol, data: [u8], questions: [Question], asked: [u32], mut into: Answers)
+    fails { BadAnswer } {
+    into.clear()
+    let root: Option<std.json.Cursor> = .Some(std.json.Cursor.new(data))
+    let wanted: std.json.Kind = match protocol {
+        .SystemOne => .Object,
+        .Decisions => .Array,
+    }
+    let answers = member(root, "answers")
+    let kind: Option<std.json.Kind> = if answers is .Some(at) { try at.kind() } else { .None }
+    if kind != .Some(wanted) { fail .NoAnswers { shown: shown(root) } }
+    let listed = answers ?? fail .NoAnswers { shown: shown(root) }
+    let taken: u64 = 0
+    for index in asked {
+        let question = questions[index.to_u64()]
+        let answer = match protocol {
+            .SystemOne => member(answers, question.key),
+            .Decisions => decision_for(listed, question, mut taken),
+        }
+        let field = match protocol {
+            .SystemOne => "noul",
+            .Decisions => "probability",
+        }
+        match question.form {
+            .YesNo { .. } => push_yes(mut into, answer, field, question)?,
+            .Choice { options } => push_choice(mut into, protocol, answer, question, options)?,
+        }
+    }
+}
+
+/// Appends a request body member the endpoint's provider_options may replace.
+priv fn push_own_member(mut out: std.bytes.Bytes, name: str, options: [JsonMember]) -> bool {
+    push_member_name(mut out, name)
+    for option in options {
+        if option.name == name {
+            out.push_str(option.json)
+            return false
+        }
+    }
+    true
+}
+
+/// Appends the request body for `asked` of `questions` about a state, whose
+/// JSON is `state`. The endpoint's provider_options replace or add to what
+/// the body has.
+pub fn Protocol.push_payload(
+    protocol: Protocol, mut out: std.bytes.Bytes, model: Option<str>, state: [u8], questions: [Question], asked: [u32], options: [JsonMember],
+) {
+    out.push_byte('{')
+    match protocol {
+        .SystemOne => {
+            if push_own_member(mut out, "state", options) { out.push_bytes(state) }
+            if push_own_member(mut out, "questions", options) {
+                out.push_byte('{')
+                for index in asked {
+                    push_member_name(mut out, questions[index.to_u64()].key)
+                    push_system_one(mut out, questions[index.to_u64()])
+                }
+                out.push_byte('}')
+            }
+            let named = model ?? ""
+            if !named.is_empty() && push_own_member(mut out, "model", options) { std.json.push_str(mut out, named) }
+        },
+        .Decisions => {
+            if push_own_member(mut out, "model", options) {
+                if model is .Some(named) { std.json.push_str(mut out, named) } else { out.push_str("null") }
+            }
+            if push_own_member(mut out, "input", options) { out.push_bytes(state) }
+            if push_own_member(mut out, "questions", options) {
+                out.push_byte('[')
+                for index in asked {
+                    if !std.bytes.ends_with(out, "[") { out.push_byte(',') }
+                    push_decision(mut out, questions[index.to_u64()])
+                }
+                out.push_byte(']')
+            }
+        },
+    }
+    let own: [str; 3] = match protocol {
+        .SystemOne => ["state", "questions", if (model ?? "").is_empty() { "" } else { "model" }],
+        .Decisions => ["model", "input", "questions"],
+    }
+    for option in options {
+        if own.any({ name => name == option.name }) { continue }
+        push_member_name(mut out, option.name)
+        out.push_str(option.json)
+    }
+    out.push_byte('}')
+}
