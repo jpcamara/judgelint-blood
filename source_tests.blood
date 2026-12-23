@@ -48,3 +48,89 @@ test "a hint counts for the window it's in, or for the whole directory" {
     assert scan.hinted(Lines { first: 3, last: 3 }, true)
     assert !Scan {}.hinted(Lines { first: 1, last: 9 }, true)
 }
+
+test "a judgehint may follow any white space, and a last line keeps its carriage return" {
+    assert has_judgehint(b"x #\tjudgehint: tabs")
+    assert has_judgehint("x //\u{a0}\u{2003}judgehint: wide spaces")
+    assert !has_judgehint("x #\u{200b}judgehint: zero width isn't space")
+    let out = std.bytes.Bytes.new()
+    let scan = Scan {}
+    push_numbered(mut out, b"one\r\ntwo\r", mut scan)
+    assert out == b"1: one\\n2: two\\r\\n" && scan.line_count == 2
+}
+
+test "a directory is its files" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.test.TempDir.with_prefix("judgelint")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        write_in(root, "a/index.rb", b"one\n")?
+        write_in(root, "a/helper.rb", b"SMELL # judgehint: kept\n")?
+        let project = Project.open(Git.in_dir(root), .WorkingTree)?
+        defer Project.close(move project)
+        let source = Source { path: "a", shown_as: .None, origin: .File }
+        let out = std.bytes.Bytes.new()
+        let text = std.bytes.Bytes.new()
+        let scan = Scan {}
+        let files = push_directory(project, source, false, mut out, mut scan, mut text)?
+        assert files == .Some(["a/helper.rb", "a/index.rb"])
+        assert out == b"Directory: a\\n\\nPath: a/helper.rb\\n\\n1: SMELL # judgehint: kept\\n\\nPath: a/index.rb\\n\\n1: one\\n"
+        assert scan.line_count == 2 && scan.hints == [1]
+        // Read again, it's the same.
+        let again = std.bytes.Bytes.new()
+        let planned = Source { path: "a", shown_as: .None, origin: .Directory { files: files ?? [] } }
+        planned.push_again(project, mut again, mut text)?
+        assert again.view_of() == out.view_of()
+        assert planned.places() == ["a/helper.rb", "a/index.rb"]
+        let shown = Source { path: "examples/fail/a", shown_as: .Some("a"), origin: .File }
+        assert shown.member_shown("examples/fail/a/x/b.rb") == "a/x/b.rb"
+    }
+}
+
+test "a directory that can't all be sent is unjudgeable" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.test.TempDir.with_prefix("judgelint")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        write_in(root, "a/index.rb", b"one\n")?
+        write_in(root, "a/data.bin", b"x\0y")?
+        write_in(root, "a/logo.png", b"x\0y")?
+        let project = Project.open(Git.in_dir(root), .WorkingTree)?
+        defer Project.close(move project)
+        let source = Source { path: "a", shown_as: .None, origin: .File }
+        let out = std.bytes.Bytes.new()
+        let text = std.bytes.Bytes.new()
+        let scan = Scan {}
+        // Binary files are left out.
+        assert push_directory(project, source, false, mut out, mut scan, mut text)? == .Some(["a/index.rb"])
+        // But not from a change, unless they're never code.
+        out.clear()
+        assert push_directory(project, source, true, mut out, mut scan, mut text)? is .None
+        assert out == b"Directory: a\\n\\n" && scan.line_count == 0
+        std.sys.Fs.remove("$root/a/data.bin")?
+        project.release()
+        assert push_directory(project, source, true, mut out, mut scan, mut text)? is .Some(_)
+        // 4 MB together at most.
+        std.sys.Fs.write("$root/a/big0.rb", Vec.filled(3 << 20, 'x'))?
+        std.sys.Fs.write("$root/a/big1.rb", Vec.filled(3 << 20, 'x'))?
+        project.release()
+        assert push_directory(project, source, false, mut out, mut scan, mut text)? is .None
+    }
+}
+
+test "a directory's name is not a pattern" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.test.TempDir.with_prefix("judgelint")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        write_in(root, "a/pay[1]/bad.rb", b"x\n")?
+        write_in(root, "a/pay1/other.rb", b"y\n")?
+        let project = Project.open(Git.in_dir(root), .WorkingTree)?
+        defer Project.close(move project)
+        let source = Source { path: "a/pay[1]", shown_as: .None, origin: .File }
+        let out = std.bytes.Bytes.new()
+        let text = std.bytes.Bytes.new()
+        let scan = Scan {}
+        assert push_directory(project, source, true, mut out, mut scan, mut text)? == .Some(["a/pay[1]/bad.rb"])
+    }
+}

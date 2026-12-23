@@ -21,6 +21,24 @@ pub struct Scan {
 priv const HINT: str = "judgehint:"
 priv const COMMENT_OPENERS: [str; 6] = ["#", "//", "--", "/*", "<!--", ";"]
 
+/// How many bytes the white space that ends at `end` takes, or 0 when
+/// what ends there isn't white space.
+priv fn space_before(line: [u8], end: u64) -> u64 {
+    if end == 0 { return 0 }
+    let last = line[end - 1]
+    if last == ' ' || (last >= '\t' && last <= '\r') { return 1 }
+    if end >= 2 && line[end - 2] == 0xC2 && (last == 0x85 || last == 0xA0) { return 2 }
+    if end < 3 { return 0 }
+    let wide = match (line[end - 3], line[end - 2]) {
+        (0xE1, 0x9A) => last == 0x80,
+        (0xE2, 0x80) => (last >= 0x80 && last <= 0x8A) || last == 0xA8 || last == 0xA9 || last == 0xAF,
+        (0xE2, 0x81) => last == 0x9F,
+        (0xE3, 0x80) => last == 0x80,
+        _ => false,
+    }
+    if wide { 3 } else { 0 }
+}
+
 /// Whether `line` has a comment that starts with `judgehint:`.
 pub fn has_judgehint(line: [u8]) -> bool {
     let from = 0
@@ -28,7 +46,11 @@ pub fn has_judgehint(line: [u8]) -> bool {
         let at = std.bytes.find(line, from, line.len, HINT)
         if at == line.len { return false }
         let end = at
-        while end > 0 && std.text.is_ascii_space(line[end - 1]) { end -= 1 }
+        loop {
+            let space = space_before(line, end)
+            if space == 0 { break }
+            end -= space
+        }
         if COMMENT_OPENERS.any({ opener => std.bytes.ends_with(line[..end], opener) }) { return true }
         from = at + 1
     }
@@ -54,7 +76,8 @@ pub fn push_numbered(mut out: std.bytes.Bytes, text: [u8], mut scan: Scan) {
     let at = 0
     while at < text.len {
         let newline = std.bytes.find_byte(text, at, text.len, '\n')
-        let end = if newline > at && text[newline - 1] == '\r' { newline - 1 } else { newline }
+        // A line's end is `\n` or `\r\n`; a `\r` that ends the text stays.
+        let end = if newline < text.len && newline > at && text[newline - 1] == '\r' { newline - 1 } else { newline }
         number += 1
         scan.line_count += 1
         if has_judgehint(text[at..end]) { scan.hints.push(scan.line_count) }
@@ -81,4 +104,117 @@ pub fn windows(line_count: u64, size: u64) -> Vec<Lines> {
 /// hints count for all of it.
 pub fn Scan.hinted(scan: Scan, lines: Lines, directory: bool) -> bool {
     !scan.hints.is_empty() && (directory || scan.hints.any({ line => line >= lines.first && line <= lines.last }))
+}
+
+/// Where a source's text comes from, read again when it's sent.
+pub enum Origin {
+    /// The file at the source's path.
+    File
+    /// Text that isn't on disk, like an example in a spec.
+    Inline { text: str }
+    /// A directory's files, except the ignored and binary ones.
+    Directory { files: Vec<str> }
+}
+
+/// What a model is shown: a file or a directory, and the name it goes by.
+pub struct Source {
+    path: str
+    /// What the model sees in place of the path, so an example's path
+    /// doesn't give its answer away.
+    shown_as: Option<str>
+    origin: Origin
+}
+
+/// The name the model sees.
+pub fn Source.shown(source: Source) -> str {
+    source.shown_as.clone() ?? source.path.clone()
+}
+
+/// A file's path inside the directory, as the model sees it.
+pub fn Source.member_shown(source: Source, file: str) -> str {
+    let inside = (file.strip_prefix(source.path) ?? file.clone()).strip_prefix("/") ?? file.clone()
+    "${source.shown()}/$inside"
+}
+
+/// The directory's files as the model sees them.
+pub fn Source.places(source: Source) -> Vec<str> {
+    if source.origin is .Directory { files } { [source.member_shown(file) for file in files] } else { [] }
+}
+
+/// Appends a heading line and the blank line after it, as the inside of a
+/// JSON string.
+priv fn push_heading(mut out: std.bytes.Bytes, label: str, name: str) {
+    out.push_str(label)
+    push_json_text(mut out, name)
+    out.push_str("\\n\\n")
+}
+
+/// Appends a file as the model is shown it: its name, then its numbered lines.
+pub fn push_file(mut out: std.bytes.Bytes, shown: str, text: [u8], mut scan: Scan) {
+    push_heading(mut out, "Path: ", shown)
+    push_numbered(mut out, text, mut scan)
+}
+
+/// Appends a directory's name and its files, read from the project.
+/// Returns the files shown, or none for a directory that can't be judged:
+/// one with a file judgelint won't send, too large or leading outside the
+/// project, or a binary one when a change is being checked, unless it's in
+/// a format that's never code, or with files that add up to more than one
+/// file can be. Then only its name is appended.
+pub fn push_directory(
+    project: Project, source: Source, changed: bool, mut out: std.bytes.Bytes, mut scan: Scan, mut text: std.bytes.Bytes,
+) -> Option<Vec<str>>
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc }
+    fails { ProjectError }
+{
+    push_heading(mut out, "Directory: ", source.shown())
+    let named = out.len()
+    let files: Vec<str> = []
+    let total = 0
+    // A directory's name is a path, not a pattern: `pay[1]` isn't `pay1`.
+    let inside = project.expand(["${escape_pattern(source.path)}/**/*"]) catch { bad => fail .Pattern { bad } }
+    for file in move inside {
+        let contents = project.read_into(file, mut text)?
+        if contents is .Text && total + text.len() <= MAX_FILE_BYTES {
+            total += text.len()
+            if !files.is_empty() { out.push_str("\\n") }
+            push_file(mut out, source.member_shown(file), text, mut scan)
+            files.push(file)
+            continue
+        }
+        let left_out = match contents {
+            .Unsendable { reason: .Binary } => !changed || is_binary_format(file),
+            .Unsendable { reason: .Ignored } => true,
+            _ => false,
+        }
+        if left_out { continue }
+        out.truncate(named)
+        scan = Scan {}
+        return .None
+    }
+    .Some(files)
+}
+
+/// Appends the files a source was planned with, read again. Fails when one
+/// can no longer be sent.
+pub fn Source.push_again(source: Source, project: Project, mut out: std.bytes.Bytes, mut text: std.bytes.Bytes)
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc }
+    fails { ProjectError }
+{
+    let scan = Scan {}
+    match source.origin {
+        .Inline { text: shown } => push_file(mut out, source.shown(), shown, mut scan),
+        .File => {
+            project.read_text_into(source.path, mut text)?
+            push_file(mut out, source.shown(), text, mut scan)
+        },
+        .Directory { files } => {
+            push_heading(mut out, "Directory: ", source.shown())
+            for i in 0..files.len() {
+                if i > 0 { out.push_str("\\n") }
+                project.read_text_into(files[i], mut text)?
+                push_file(mut out, source.member_shown(files[i]), text, mut scan)
+            }
+        },
+    }
 }

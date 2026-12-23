@@ -94,3 +94,20 @@ pub fn Patterns.is_match(patterns: Patterns, path: str) -> bool {
     }
     false
 }
+
+/// `text` as a pattern that matches only itself: each wildcard character
+/// in a class of its own.
+pub fn escape_pattern(text: str) -> str {
+    let escaped = std.bytes.Bytes.with_capacity(text.len())
+    let bytes: [u8] = text
+    for b in bytes {
+        if b == '?' || b == '*' || b == '[' || b == ']' || b == '{' || b == '}' {
+            escaped.push_byte('[')
+            escaped.push_byte(b)
+            escaped.push_byte(']')
+        } else {
+            escaped.push_byte(b)
+        }
+    }
+    escaped.into_str_lossy()
+}
