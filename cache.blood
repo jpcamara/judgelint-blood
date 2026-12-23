@@ -64,18 +64,17 @@ priv struct Cache.Entry {
 
 /// Where the answers of earlier runs are in the cache file, as it was when
 /// the run began. Nothing changes it, so every task can read it.
-pub linear struct Cache {
-    /// Where answers are kept. Without one, under --no-cache, nothing is.
-    priv path: Option<str>
-    /// The file that was indexed, kept open to read answers from, and so
-    /// another put in its place is noticed.
-    priv store: Option<std.os.Fd>
-    /// Each whole record, by the start of its key and then by its place:
-    /// of the records under one key, the latest is last.
-    priv index: Vec<Cache.Entry>
-    /// Where the last whole record ended when the file was indexed, or 0 when
-    /// it was new or empty.
-    priv end: u64
+pub linear enum Cache {
+    /// Nothing is kept, as under --no-cache.
+    Off
+    /// Answers will be kept at `path`, where no file was.
+    New { path: str }
+    /// The file at `path`: `store` is kept open to read answers from, and
+    /// so another put in its place is noticed. `index` has each whole
+    /// record, by the start of its key and then by its place: of the
+    /// records under one key, the latest is last. `end` is where the last
+    /// whole record ended.
+    Indexed { path: str, store: std.os.Fd, index: Vec<Cache.Entry>, end: u64 }
 }
 
 /// The part of the cache file a task read last. Each task has its own.
@@ -161,30 +160,28 @@ priv fn refuse_link(path: str) needs { std.sys.Fs } fails { Cache.Error } {
     if !dir.is_empty() && is_link(dir) { fail .Link { path: dir } }
 }
 
-/// A cache with no file behind it yet.
-priv fn Cache.unsaved(move path: Option<str>) -> Cache {
-    Cache { path, store: .None, index: [], end: 0 }
-}
-
 /// A cache that keeps nothing, as under --no-cache.
 pub fn Cache.new() -> Cache {
-    Cache.unsaved(.None)
+    .Off
 }
 
 /// The cache kept in the file at `path`, which needn't be there yet.
 pub fn Cache.open(path: str) -> Cache needs { std.sys.Fs } fails { Cache.Error } {
     refuse_link(path)?
-    if !(std.sys.Fs.exists(path) ?? false) { return Cache.unsaved(.Some(path.clone())) }
+    if !(std.sys.Fs.exists(path) ?? false) { return .New { path: path.clone() } }
     let store = std.sys.Fs.open(path, .Read) catch { cause => fail .Unreadable { path: path.clone(), cause } }
     errdefer std.sys.Fs.close_quiet(move store)
     let indexed = try { index_store(store, std.sys.Fs.size(store)?)? } catch { cause => fail .Unreadable { path: path.clone(), cause } }
     let (index, end) = indexed ?? fail .NotCache { path: path.clone(), saving: false }
-    Cache { path: .Some(path.clone()), store: .Some(move store), index, end }
+    .Indexed { path: path.clone(), store, index, end }
 }
 
 /// Whether earlier runs left no answers, so there's nothing to look up.
 pub fn Cache.is_empty(cache: Cache) -> bool {
-    cache.index.is_empty()
+    match cache {
+        .Indexed { index, .. } => index.is_empty(),
+        .Off | .New { .. } => true,
+    }
 }
 
 /// Fills `values` from the record of `store` at `at`, when it's under
@@ -226,8 +223,8 @@ pub fn Cache.get_into(cache: Cache, mut reader: Cache.Reader, key: [u8], mut val
     fails { Cache.Error }
 {
     values.clear()
-    if cache.path is .Some(path) && cache.store is .Some(store) {
-        let found = reader.find(cache.index, store, key, mut values) catch { cause => fail .Unreadable { path: path.clone(), cause } }
+    if cache is .Indexed { path, store, index, .. } {
+        let found = reader.find(index, store, key, mut values) catch { cause => fail .Unreadable { path: path.clone(), cause } }
         return found ?? fail .Changed { path: path.clone() }
     }
     false
@@ -239,7 +236,7 @@ pub fn Cache.insert(cache: Cache, mut added: Cache.Additions, key: [u8], values:
     needs { std.sys.Fs }
     fails { Cache.Error }
 {
-    if cache.path.is_none() { return }
+    if cache is .Off { return }
     added.records.push_bytes(key)
     added.records.push_u32_le(values.len().to_u32())
     for value in values { added.records.push_u64_le(value.to_bits()) }
@@ -273,15 +270,15 @@ priv fn Cache.append(cache: Cache, mut added: Cache.Additions, file: std.os.Fd, 
     // The file indexed when the run began, or one made since: never another
     // put in its place.
     let now = std.sys.Fs.stat_fd(file) catch { cause => fail .Unsaved { cause } }
-    let replaced = if cache.store is .Some(then) {
-        let then = std.sys.Fs.stat_fd(then) catch { cause => fail .Unsaved { cause } }
-        then.file_id() != now.file_id()
-    } else {
-        false
+    let known = added.saved_to
+    let replaced = false
+    if cache is .Indexed { store, end, .. } {
+        let then = std.sys.Fs.stat_fd(store) catch { cause => fail .Unsaved { cause } }
+        replaced = then.file_id() != now.file_id()
+        known = std.num.max(end, known)
     }
     // What was indexed and what this run wrote since are whole records;
     // a file that no longer holds them isn't the one they went to.
-    let known = std.num.max(cache.end, added.saved_to)
     if replaced || now.len < known { fail .Changed { path: path.clone() } }
     let whole = whole_records_end(file, known, now.len) catch { cause => fail .Unsaved { cause } }
     let end = whole ?? fail .NotCache { path: path.clone(), saving: true }
@@ -301,7 +298,11 @@ priv fn Cache.append(cache: Cache, mut added: Cache.Additions, file: std.os.Fd, 
 
 /// Writes out the answers added so far.
 pub fn Cache.flush(cache: Cache, mut added: Cache.Additions) needs { std.sys.Fs } fails { Cache.Error } {
-    let path = cache.path.clone() ?? return
+    let path = match cache {
+        .Off => return,
+        .New { path } => path,
+        .Indexed { path, .. } => path,
+    }
     if added.records.is_empty() { return }
     let dir = std.path.parent(path) ?? ""
     if !dir.is_empty() {
@@ -317,6 +318,8 @@ pub fn Cache.flush(cache: Cache, mut added: Cache.Additions) needs { std.sys.Fs 
 
 /// Lets go of the file.
 pub fn Cache.close(move cache: Cache) needs { std.sys.Fs } {
-    let Cache { store, .. } = move cache
-    if move store is .Some(file) { std.sys.Fs.close_quiet(move file) }
+    match move cache {
+        .Indexed { store, .. } => std.sys.Fs.close_quiet(move store),
+        .Off | .New { .. } => {},
+    }
 }
