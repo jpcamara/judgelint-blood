@@ -174,7 +174,7 @@ priv fn Context.read(run: Run, group: RuleId) -> Context
     let files = run.project.expand(rule.context) catch { bad => fail .Pattern { bad } }
     for i in 0..files.len() {
         tail.push_str(if i == 0 { "\\nContext, for reference only (not under review):\\n\\n" } else { "\\n" })
-        run.project.read_text_into(files[i], mut text) catch { bad => fail .Context { rule: rule.id.clone(), bad } }
+        run.project.read_text_into(files[i], .None, mut text) catch { bad => fail .Context { rule: rule.id.clone(), bad } }
         tail.push_str("Path: ")
         push_json_text(mut tail, files[i])
         tail.push_str("\\n\\n")
@@ -294,11 +294,14 @@ priv fn States.push_directory(mut states: States, run: Run, source: Source, chan
 
 /// Writes a waiting job's state again, from its source as it is now, and
 /// says whether it's the state that was planned: a file that changed since
-/// would be cached under the wrong contents.
-pub fn States.rewrite(mut states: States, run: Run, ask: Ask) -> bool needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
+/// would be cached under the wrong contents. A file in `held` is opened by
+/// its name there.
+pub fn States.rewrite(mut states: States, run: Run, ask: Ask, held: Option<Held>) -> bool
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc }
+{
     let written = try {
         states.open(run, ask.group)?
-        ask.source.push_again(run.project, mut states.json, mut states.text) catch { bad => fail PlanError.Project { bad } }
+        ask.source.push_again(run.project, held, mut states.json, mut states.text) catch { bad => fail PlanError.Project { bad } }
     }
     let (digest, _) = states.close(run, ask.group)
     written is .Ok(_) && digest == ask.state_digest
@@ -858,7 +861,7 @@ priv fn States.push_example(mut states: States, run: Run, move source: Source, d
     if source.origin is .Inline { text } {
         push_file(mut states.json, source.shown(), text, mut scan)
     } else {
-        run.project.read_text_into(source.path, mut states.text) catch { bad => fail .Project { bad } }
+        run.project.read_text_into(source.path, .None, mut states.text) catch { bad => fail .Project { bad } }
         push_file(mut states.json, source.shown(), states.text, mut scan)
     }
     source

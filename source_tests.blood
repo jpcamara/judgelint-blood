@@ -79,7 +79,7 @@ test "a directory is its files" {
         // Read again, it's the same.
         let again = std.bytes.Bytes.new()
         let planned = Source { path: "a", shown_as: .None, origin: .Directory { files: files ?? [] } }
-        planned.push_again(project, mut again, mut text)?
+        planned.push_again(project, .None, mut again, mut text)?
         assert again.view_of() == out.view_of()
         assert planned.places() == ["a/helper.rb", "a/index.rb"]
         let shown = Source { path: "examples/fail/a", shown_as: .Some("a"), origin: .File }

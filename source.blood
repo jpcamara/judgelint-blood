@@ -195,9 +195,9 @@ pub fn push_directory(
     .Some(files)
 }
 
-/// Appends the files a source was planned with, read again. Fails when one
-/// can no longer be sent.
-pub fn Source.push_again(source: Source, project: Project, mut out: std.bytes.Bytes, mut text: std.bytes.Bytes)
+/// Appends the files a source was planned with, read again; one in `held`
+/// by its name there. Fails when one can no longer be sent.
+pub fn Source.push_again(source: Source, project: Project, held: Option<Held>, mut out: std.bytes.Bytes, mut text: std.bytes.Bytes)
     needs { std.sys.Fs, std.sys.Process, std.os.Libc }
     fails { ProjectError }
 {
@@ -205,14 +205,14 @@ pub fn Source.push_again(source: Source, project: Project, mut out: std.bytes.By
     match source.origin {
         .Inline { text: shown } => push_file(mut out, source.shown(), shown, mut scan),
         .File => {
-            project.read_text_into(source.path, mut text)?
+            project.read_text_into(source.path, held, mut text)?
             push_file(mut out, source.shown(), text, mut scan)
         },
         .Directory { files } => {
             push_heading(mut out, "Directory: ", source.shown())
             for i in 0..files.len() {
                 if i > 0 { out.push_str("\\n") }
-                project.read_text_into(files[i], mut text)?
+                project.read_text_into(files[i], held, mut text)?
                 push_file(mut out, source.member_shown(files[i]), text, mut scan)
             }
         },

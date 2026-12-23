@@ -1,13 +1,20 @@
 /// Sends a plan's requests and settles its jobs with what comes back.
-/// Requests go out a window at a time. Each job's state is written again
-/// from its source, so a file that changed since it was planned isn't
-/// sent, and no state is held while it waits its turn.
+/// Tasks claim runs of whole jobs and send them a window at a time. Each
+/// job's state is written again from its source, so a file that changed
+/// since it was planned isn't sent, and no state is held while it waits its
+/// turn.
 namespace judgelint
 
-/// How many requests are out at once, across every file. A window is as
-/// many: each request holds its body, so this bounds what a run of any size
-/// keeps in memory, and how many are sent after one fails.
+/// How many requests are out at once, across every file and task. A task's
+/// window is its share of them: each request holds its body, so this bounds
+/// what a run of any size keeps in memory, and how many are sent after one
+/// fails.
 priv const REQUESTS_AT_ONCE: u64 = 32
+/// How many tasks send. Each reads its jobs' files again, as each of the
+/// tasks that planned them did.
+priv const SEND_TASKS: u64 = 4
+/// About how many requests a task claims at a time.
+priv const CLAIM: u64 = 64
 
 /// Why sending stopped.
 pub enum SendError {
@@ -34,9 +41,30 @@ priv enum Received {
     Failed { error: SendError }
 }
 
-/// What sending keeps from window to window.
+/// The first request that failed, and why.
+priv struct SendFailure {
+    at: u64
+    error: SendError
+}
+
+/// A job whose requests were all answered.
+priv struct Settlement {
+    job: JobId
+    verdicts: Vec<Verdict>
+}
+
+/// What a task's share of the sending came to.
+priv struct Sent {
+    settled: Vec<Settlement>
+    usage: Usage
+    failed: Option<SendFailure>
+    unsaved: Option<CacheError>
+}
+
+/// What a task keeps from window to window.
 priv struct Sender {
-    priv targets: std.arena.Arena<ModelId, Target>
+    /// How many requests a window holds.
+    priv at_once: u64
     priv states: States = States {}
     /// The state as a JSON string, for a model that takes it as text.
     priv quoted: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -45,6 +73,8 @@ priv struct Sender {
     priv read: Answers = Answers {}
     /// The window's first request.
     priv from: u64 = 0
+    /// The first request no window has held yet.
+    priv next: u64 = 0
     /// The window's waiting jobs.
     priv jobs: Vec<JobId> = []
     /// For each of the window's requests, its job's place in `jobs`.
@@ -54,18 +84,26 @@ priv struct Sender {
     /// For each job in `jobs`, each model's answers.
     priv answers: Vec<Answers> = []
     priv values: Vec<f64> = []
+    priv settled: Vec<Settlement> = []
+    priv added: Cache.Additions = Cache.Additions {}
+    priv usage: Usage = Usage {}
     /// The first failure. After one, no more windows are sent: a dead
     /// endpoint fails the run once.
-    priv failed: Option<SendError> = .None
+    priv failed: Option<SendFailure> = .None
 }
 
 /// Where each model's requests go.
-priv fn Sender.new(run: Run) -> Sender needs { std.sys.Env } fails { SendError } {
+priv fn targets_of(run: Run) -> std.arena.Arena<ModelId, Target> needs { std.sys.Env } fails { SendError } {
     let targets: std.arena.Arena<ModelId, Target> = std.arena.Arena.with_capacity(run.models.len())
     for model in run.models.values_view() {
         targets.alloc(model.client.target() catch { bad => fail .Ask { bad } })
     }
-    Sender { targets }
+    targets
+}
+
+/// Notes the failure of the request at `at`, unless an earlier one is noted.
+priv fn Sender.fail_at(mut sender: Sender, at: u64, move error: SendError) {
+    if sender.failed is .None { sender.failed = .Some(SendFailure { at, error }) }
 }
 
 /// How many requests the job of the request at `at`, its first, has.
@@ -117,10 +155,20 @@ priv fn Sender.body(mut sender: Sender, run: Run, plan: Plan, ask: Ask, request:
     body.into_vec()
 }
 
-/// Makes the requests at `pending` ready to send. A job whose source
-/// changed since it was planned fails the run, and its requests are taken
-/// out of `pending`.
-priv fn Sender.make_ready(mut sender: Sender, run: Run, plan: Plan, mut pending: Vec<u64>) -> Vec<http.ClientRequest>
+/// The directory of the file a request's job is about, when it's about one
+/// file named by a path with no `..` in it.
+priv fn directory_of(plan: Plan, index: u64) -> Option<str> {
+    let ask = if plan.jobs[plan.requests[index].job] is .Waiting { ask } { ask } else { return .None }
+    if !(ask.source.origin is .File) || !is_plain(ask.source.path) { return .None }
+    .Some(ask.source.path[..name_start(ask.source.path)].clone())
+}
+
+/// Makes the requests at `pending` ready to send, reading the files in
+/// `held` by name. A job whose source changed since it was planned fails
+/// the run, and its requests are taken out of `pending`.
+priv fn Sender.make_ready(
+    mut sender: Sender, run: Run, plan: Plan, targets: std.arena.Arena<ModelId, Target>, mut pending: Vec<u64>, held: Option<Held>,
+) -> Vec<http.ClientRequest>
     needs { std.sys.Fs, std.sys.Process, std.os.Libc }
 {
     let ready: Vec<http.ClientRequest> = Vec.with_capacity(pending.len())
@@ -132,15 +180,15 @@ priv fn Sender.make_ready(mut sender: Sender, run: Run, plan: Plan, mut pending:
         let ask = if plan.jobs[request.job] is .Waiting { ask } { ask } else { continue }
         if written != .Some(request.job) {
             written = .Some(request.job)
-            same = sender.states.rewrite(run, ask)
+            same = sender.states.rewrite(run, ask, held)
             sender.quoted.clear()
             sender.quoted.push_byte('"')
             push_json_text(mut sender.quoted, sender.states.json)
             sender.quoted.push_byte('"')
-            if !same && sender.failed is .None { sender.failed = .Some(.Changed { path: ask.source.path.clone() }) }
+            if !same { sender.fail_at(index, .Changed { path: ask.source.path.clone() }) }
         }
         if !same { continue }
-        ready.push(sender.targets[request.model].with_body(sender.body(run, plan, ask, request)))
+        ready.push(targets[request.model].with_body(sender.body(run, plan, ask, request)))
         sent.push(index)
     }
     pending = sent
@@ -158,7 +206,7 @@ priv fn retry_after_ms(response: http.ClientResponse) -> Option<u64> {
 
 /// Keeps the answers in a response to the request at `index`: for the
 /// job's verdicts, and in the cache.
-priv fn Sender.keep(mut sender: Sender, run: Run, plan: Plan, index: u64, body: [u8], mut added: Cache.Additions, mut usage: Usage)
+priv fn Sender.keep(mut sender: Sender, run: Run, plan: Plan, index: u64, body: [u8])
     needs { std.sys.Fs }
     fails { SendError }
 {
@@ -168,7 +216,7 @@ priv fn Sender.keep(mut sender: Sender, run: Run, plan: Plan, index: u64, body: 
     let label = model.client.endpoint.label()
     if !is_json(body) { fail .Ask { bad: .NotJson { label, start: first_bytes(body) } } }
     let data = answers_object(body)
-    usage.record(data, model.client.endpoint.price_per_million)
+    sender.usage.record(data, model.client.endpoint.price_per_million)
     let places = plan.asked[request.first..request.first + request.count]
     sender.ids.clear()
     for place in places { sender.ids.push(plan.sets[ask.set].questions[place.to_u64()]) }
@@ -180,7 +228,7 @@ priv fn Sender.keep(mut sender: Sender, run: Run, plan: Plan, index: u64, body: 
     for i in 0..places.len {
         let values = sender.read.get(i) ?? continue
         let key = Cache.key(plan.questions[sender.ids[i]].digest, state, model.label)
-        run.cache.put(mut added, key, values) catch { bad => fail .Cache { bad } }
+        run.cache.put(mut sender.added, key, values) catch { bad => fail .Cache { bad } }
         sender.answers[slot * run.models.len() + request.model.index.to_u64()].set(places[i].to_u64(), values)
     }
     sender.open[slot] -= 1
@@ -191,7 +239,6 @@ priv fn Sender.keep(mut sender: Sender, run: Run, plan: Plan, index: u64, body: 
 /// stalled connection might.
 priv fn Sender.receive(
     mut sender: Sender, run: Run, plan: Plan, index: u64, result: Result<http.ClientResponse, http.ClientError>, attempt: u64,
-    mut added: Cache.Additions, mut usage: Usage,
 ) -> Received
     needs { std.sys.Fs }
 {
@@ -200,7 +247,7 @@ priv fn Sender.receive(
     match result {
         .Ok(response) => {
             if response.is_ok() {
-                let kept = try sender.keep(run, plan, index, response.bytes(), mut added, mut usage)
+                let kept = try sender.keep(run, plan, index, response.bytes())
                 return if kept is .Err(error) { .Failed { error } } else { .Answered }
             }
             if !RETRY_STATUSES.any(|status| status == response.status) || attempt > RETRIES {
@@ -219,26 +266,26 @@ priv fn Sender.receive(
 
 /// Sends the window's requests, and again those worth it, until each is
 /// answered or has failed.
-priv fn Sender.send_window(mut sender: Sender, run: Run, plan: Plan, end: u64, mut added: Cache.Additions, mut usage: Usage)
+priv fn Sender.send_window(
+    mut sender: Sender, run: Run, plan: Plan, targets: std.arena.Arena<ModelId, Target>, end: u64, held: Option<Held>,
+)
     needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.os.Libc }
 {
     let pending: Vec<u64> = [index for index in sender.from..end]
     let attempt = 1
     while !pending.is_empty() {
-        let ready = sender.make_ready(run, plan, mut pending)
-        let results = http.Client.execute_all(ready, REQUESTS_AT_ONCE)
+        let ready = sender.make_ready(run, plan, targets, mut pending, held)
+        let results = http.Client.execute_all(ready, sender.at_once)
         let again: Vec<u64> = []
         let wait_ms = 0
         for i in 0..pending.len() {
-            match sender.receive(run, plan, pending[i], results[i], attempt, mut added, mut usage) {
+            match sender.receive(run, plan, pending[i], results[i], attempt) {
                 .Answered => {},
                 .Again { after_ms } => {
                     again.push(pending[i])
                     wait_ms = std.num.max(wait_ms, after_ms)
                 },
-                .Failed { error } => {
-                    if sender.failed is .None { sender.failed = .Some(error) }
-                },
+                .Failed { error } => sender.fail_at(pending[i], move error),
             }
         }
         if !again.is_empty() { std.time.sleep(std.time.millis(wait_ms.to_i64())) }
@@ -265,39 +312,116 @@ priv fn Sender.fill_cached(mut sender: Sender, run: Run, plan: Plan, ask: Ask, s
 }
 
 /// Settles the window's jobs whose requests were all answered.
-priv fn Sender.settle(mut sender: Sender, run: Run, mut plan: Plan) {
+priv fn Sender.settle(mut sender: Sender, run: Run, plan: Plan) {
     for slot in 0..sender.jobs.len() {
         if sender.open[slot] != 0 { continue }
         let job = sender.jobs[slot]
-        let verdicts = if plan.jobs[job] is .Waiting { ask } {
-            sender.fill_cached(run, plan, ask, slot)
-            let answers = sender.answers[slot * run.models.len()..(slot + 1) * run.models.len()]
-            verdicts_for(run, plan.questions, plan.sets[ask.set], answers, ask.source, ask.expected)
-        } else {
-            continue
-        }
-        plan.jobs.set_at(job, .Settled { verdicts })
+        let ask = if plan.jobs[job] is .Waiting { ask } { ask } else { continue }
+        sender.fill_cached(run, plan, ask, slot)
+        let answers = sender.answers[slot * run.models.len()..(slot + 1) * run.models.len()]
+        let verdicts = verdicts_for(run, plan.questions, plan.sets[ask.set], answers, ask.source, ask.expected)
+        sender.settled.push(Settlement { job, verdicts })
     }
 }
 
-/// Sends every request of the plan and settles the jobs they answer, then
+/// Where the tasks' claims of requests start and end: every `CLAIM`
+/// requests or so, and never inside a job.
+priv fn claims_of(requests: [Request]) -> Vec<u64> {
+    let bounds: Vec<u64> = [0]
+    let at = 0
+    while at < requests.len {
+        at += requests_of_job(requests, at)
+        if at - bounds[bounds.len() - 1] >= CLAIM && at < requests.len { bounds.push(at) }
+    }
+    bounds.push(requests.len)
+    bounds
+}
+
+/// What a task is sending from: the run, its plan and where requests go.
+priv struct Sending {
+    run: view Run
+    plan: view Plan
+    targets: view std.arena.Arena<ModelId, Target>
+}
+
+/// Sends windows from the sender's next request up to `to`, until one
+/// starts in a directory other than `held`, or a task has set `stopped`
+/// because a request failed.
+priv fn Sender.send_windows(mut sender: Sender, sending: Sending, to: u64, held: Option<Held>, stopped: std.sync.Atomic<u64>)
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.os.Libc }
+{
+    let first = sender.next
+    while sender.next < to && stopped.load(.Relaxed) == 0 {
+        let from = sender.next
+        if from > first && held is .Some(held) && !(directory_of(sending.plan, from) is .Some(name) && name == held.name) { break }
+        let end = std.num.min(from + sender.at_once, to)
+        sender.open_window(sending.run, sending.plan, from, end)
+        sender.send_window(sending.run, sending.plan, sending.targets, end, held)
+        sender.settle(sending.run, sending.plan)
+        if sender.failed.is_some() { stopped.store(1, .Relaxed) }
+        sender.next = end
+    }
+}
+
+/// Sends windows up to `to` with the directory of the next file held open,
+/// for as long as windows start in it. Any other file is opened by its
+/// whole path.
+priv fn Sender.send_directory(mut sender: Sender, sending: Sending, to: u64, stopped: std.sync.Atomic<u64>)
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.os.Libc }
+{
+    let name = directory_of(sending.plan, sender.next) ?? ""
+    let opened = try sending.run.project.open_dir(name)
+    match move opened {
+        .Ok(dir) => {
+            defer std.os.DirFd.close_quiet(move dir)
+            sender.send_windows(sending, to, .Some(Held { name, dir }), stopped)
+        },
+        .Err(_) => sender.send_windows(sending, to, .None, stopped),
+    }
+}
+
+/// Sends claims of requests until none are left, or a request has failed.
+priv fn send_share(sending: Sending, claims: [u64], at_once: u64, next: std.sync.Atomic<u64>, stopped: std.sync.Atomic<u64>) -> Sent
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.os.Libc }
+{
+    let sender = Sender { at_once }
+    let claim = next.fetch_add(1, .Relaxed)
+    while claim + 1 < claims.len {
+        sender.next = claims[claim]
+        while sender.next < claims[claim + 1] && stopped.load(.Relaxed) == 0 {
+            sender.send_directory(sending, claims[claim + 1], stopped)
+        }
+        claim = next.fetch_add(1, .Relaxed)
+    }
+    let saved = try sending.run.cache.flush(mut sender.added)
+    let Sender { settled, usage, failed, .. } = move sender
+    Sent { settled, usage, failed, unsaved: if saved is .Err(bad) { .Some(bad) } else { .None } }
+}
+
+/// Sends every request of the plan and settles the jobs they answer, and
 /// writes the new answers to the cache. After a request fails no more
 /// windows are sent, from any file: a dead endpoint fails the run once.
 /// Answers that came back are kept.
-pub fn send(run: Run, mut plan: Plan, mut added: Cache.Additions, mut usage: Usage)
-    needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc }
+pub fn send(run: Run, mut plan: Plan, mut usage: Usage)
+    needs { http.Client, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc }
     fails { SendError }
 {
-    let sender = Sender.new(run)?
-    let from = 0
-    while from < plan.requests.len() && sender.failed is .None {
-        let end = std.num.min(from + REQUESTS_AT_ONCE, plan.requests.len())
-        sender.open_window(run, plan, from, end)
-        sender.send_window(run, plan, end, mut added, mut usage)
-        sender.settle(run, mut plan)
-        from = end
+    let targets = targets_of(run)?
+    let claims = claims_of(plan.requests)
+    let tasks = std.num.min(SEND_TASKS, std.num.min(std.tasks.Tasks.width(), claims.len() - 1))
+    let next = std.sync.Atomic.new<u64>(0)
+    let stopped = std.sync.Atomic.new<u64>(0)
+    let sending = Sending { run, plan, targets }
+    let shares = std.tasks.run_workers<Sent>(tasks) { _ => send_share(sending, claims, REQUESTS_AT_ONCE / tasks, next, stopped) }
+    let failed: Option<SendFailure> = .None
+    let unsaved: Option<CacheError> = .None
+    for share in move shares {
+        let Sent { settled, usage: used, failed: stopped_at, unsaved: bad } = move share
+        for settlement in move settled { plan.jobs.set_at(settlement.job, .Settled { verdicts: settlement.verdicts }) }
+        usage.absorb(used)
+        if stopped_at is .Some(failure) && !(failed is .Some(first) && first.at < failure.at) { failed = .Some(failure) }
+        if unsaved is .None { unsaved = bad }
     }
-    let saved = try run.cache.flush(mut added)
-    if std.mem.take(mut sender.failed) is .Some(error) { fail error }
-    if saved is .Err(bad) { fail .Cache { bad } }
+    if failed is .Some(failure) { fail failure.error }
+    if unsaved is .Some(bad) { fail .Cache { bad } }
 }

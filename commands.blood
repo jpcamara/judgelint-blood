@@ -209,13 +209,12 @@ priv fn guard_cost(run: Run, plan: Plan) fails { CommandError } {
 
 /// Checks the keys and the cost, then sends what the plan asks.
 priv fn Session.ask(mut session: Session, run: Run, mut plan: Plan)
-    needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc }
+    needs { http.Client, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc }
     fails { CommandError }
 {
     check_keys(run, plan)?
     if !session.yes { guard_cost(run, plan)? }
-    let added = Cache.Additions {}
-    send(run, mut plan, mut added, mut session.usage) catch { bad => fail .Send { bad } }
+    send(run, mut plan, mut session.usage) catch { bad => fail .Send { bad } }
 }
 
 /// Plans the files of a check and says what was left out, up to the first
@@ -328,7 +327,7 @@ priv fn rules_named(move rules: std.arena.Arena<RuleId, Rule>, ids: [str]) -> st
 
 /// Judges each rule's examples and reports what the models get wrong.
 pub fn Session.test(mut session: Session, ids: [str]) -> u8
-    needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc }
+    needs { http.Client, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc }
     fails { CommandError }
 {
     let project = Project.open(Git.in_dir("."), .WorkingTree) catch { bad => fail .Project { bad } }

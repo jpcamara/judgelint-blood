@@ -52,6 +52,14 @@ pub fn Usage.record(mut usage: Usage, response: [u8], price_per_million: Option<
     }
 }
 
+/// Adds what another task counted.
+pub fn Usage.absorb(mut usage: Usage, other: Usage) {
+    usage.requests += other.requests
+    usage.input_tokens += other.input_tokens
+    usage.cost += other.cost
+    usage.unpriced = usage.unpriced || other.unpriced
+}
+
 /// The run's cost, to a millionth of a dollar, when every request had one.
 pub fn Usage.cost_usd(usage: Usage) -> Option<f64> {
     if usage.unpriced { .None } else { .Some((usage.cost * 1e6).round() / 1e6) }

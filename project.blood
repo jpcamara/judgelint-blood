@@ -568,12 +568,25 @@ pub fn Project.read_from_into(project: Project, dir: std.os.DirFd, path: str, mu
     }
 }
 
-/// Reads into `into` the text of a file that must be sendable.
-pub fn Project.read_text_into(project: Project, path: str, mut into: std.bytes.Bytes)
+/// A directory held open by `Project.open_dir`, and the path it was opened
+/// by, with the `/` that ends it.
+pub struct Held {
+    name: str
+    dir: view std.os.DirFd
+}
+
+/// Reads into `into` the text of a file that must be sendable. A file in
+/// `held` is opened by its name there.
+pub fn Project.read_text_into(project: Project, path: str, held: Option<Held>, mut into: std.bytes.Bytes)
     needs { std.sys.Fs, std.sys.Process, std.os.Libc }
     fails { ProjectError }
 {
-    if project.read_into(path, mut into)? is .Unsendable { reason } { fail .NotSendable { why: reason.why(path) } }
+    let contents = if held is .Some(held) && path[..name_start(path)] == held.name {
+        project.read_from_into(held.dir, path, mut into)?
+    } else {
+        project.read_into(path, mut into)?
+    }
+    if contents is .Unsendable { reason } { fail .NotSendable { why: reason.why(path) } }
 }
 
 /// The text of a file that must be sendable.
@@ -582,7 +595,7 @@ pub fn Project.read_text(project: Project, path: str) -> str
     fails { ProjectError }
 {
     let text = std.bytes.Bytes.new()
-    project.read_text_into(path, mut text)?
+    project.read_text_into(path, .None, mut text)?
     text.into_str_lossy()
 }
 
