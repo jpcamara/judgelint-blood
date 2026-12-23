@@ -186,7 +186,8 @@ priv fn Context.read(run: Run, group: RuleId) -> Context
     Context { head: head.into_vec(), tail: tail.into_vec(), has_prose: rule.prose is .Some(_) }
 }
 
-/// Whether a change touched a range. With no change, every range is.
+/// Whether a change touched a range. In a file the change doesn't name,
+/// none is.
 priv fn is_touched(lines: Option<view Changed>, range: Lines) -> bool {
     match lines {
         .Some(.All) => true,
@@ -217,16 +218,22 @@ priv struct Subject {
     priv lines: Option<view Changed>
 }
 
-/// What decides a rule's questions about a source: its ranges, changed
-/// lines and judgehints. Sources that match share their questions.
-priv fn Subject.shape(subject: Subject, rule: Rule, id: RuleId, ranges: [Lines]) -> str {
-    let shape = "${id.index}:"
+/// Appends what decides a rule's questions about a source: its ranges,
+/// changed lines and judgehints. Sources that match share their questions.
+priv fn Subject.push_shape(subject: Subject, rule: Rule, id: RuleId, ranges: [Lines], mut out: std.bytes.Bytes) {
+    out.push_u64(id.index.to_u64())
     for range in ranges {
-        let changed = changed_lines(rule, subject.lines, range) ?? []
-        let hinted = subject.scan.hinted(range, false)
-        shape.push("${range.first}-${range.last}:$changed:$hinted;")
+        out.push_byte(':')
+        out.push_u64(range.first)
+        out.push_byte('-')
+        out.push_u64(range.last)
+        for line in changed_lines(rule, subject.lines, range) ?? [] {
+            out.push_byte(',')
+            out.push_u64(line)
+        }
+        if subject.scan.hinted(range, false) { out.push_byte('!') }
     }
-    shape
+    out.push_byte('|')
 }
 
 /// The questions a rule asks of a source's ranges.
@@ -322,6 +329,12 @@ pub struct Planner {
     priv states: States = States {}
     priv reader: Cache.Reader = Cache.Reader {}
     priv values: Vec<f64> = []
+    /// The rules that ask about the source being planned.
+    priv touched: Touched = Touched {}
+    /// What decides the questions about it.
+    priv shape: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// The rules of the group being planned.
+    priv members: Vec<RuleId> = []
     /// Each model's cached answers to the job being packed.
     priv answers: Vec<Answers> = []
     /// The rules that govern the file being planned.
@@ -335,28 +348,47 @@ pub struct Planner {
     out: Planned = Planned {}
 }
 
-/// The set of the questions `ruled` rules ask of a subject, each rule's
-/// made once for a shape and shared by the sources that match.
-priv fn Planner.set_for(mut planner: Planner, run: Run, subject: Subject, ruled: [RuleId], ranges: [Vec<Lines>]) -> SetId {
-    let shared = !ruled.any(|id| run.rules[id].scope == .Directory)
-    let shapes: Vec<str> = [subject.shape(run.rules[ruled[i]], ruled[i], ranges[i]) for i in 0..ruled.len()]
-    let key = std.text.join(shapes, "|")
-    if shared && planner.together.get_cloned_str(key) is .Some(set) { return set }
-    let set = QuestionSet { by_rule: Vec.with_capacity(ruled.len()), questions: [] }
-    for i in 0..ruled.len() {
-        let known: Option<Vec<QuestionId>> = if shared { planner.asked.get_cloned_str(shapes[i]) } else { .None }
+/// Makes the set of the questions the rules ask of a subject. Each rule's
+/// are made once for a shape and shared by the sources that match, unless
+/// `shared` is false.
+priv fn Planner.make_set(mut planner: Planner, run: Run, subject: Subject, touched: Touched, shared: bool) -> SetId {
+    let set = QuestionSet { by_rule: Vec.with_capacity(touched.rules.len()), questions: [] }
+    let shape = std.bytes.Bytes.new()
+    for ruled in touched.rules {
+        let rule = run.rules[ruled.rule]
+        let ranges = touched.ranges[ruled.from..ruled.from + ruled.count]
+        shape.clear()
+        subject.push_shape(rule, ruled.rule, ranges, mut shape)
+        let known: Option<Vec<QuestionId>> = if shared { planner.asked.lookup_bytes(shape) } else { .None }
         let ids: Vec<QuestionId> = known ?? {
             let made: Vec<QuestionId> = []
-            for question in move subject.questions(run.rules[ruled[i]], ranges[i]) { made.push(planner.questions.alloc(question)) }
-            if shared { planner.asked.insert(shapes[i].clone(), made.clone()) }
+            for question in move subject.questions(rule, ranges) { made.push(planner.questions.alloc(question)) }
+            if shared { planner.asked.insert(std.text.from_utf8_lossy(shape), made.clone()) }
             made
         }
-        set.by_rule.push(RuleQuestions { rule: ruled[i], count: ids.len() })
+        set.by_rule.push(RuleQuestions { rule: ruled.rule, count: ids.len() })
         for id in ids { set.questions.push(id) }
     }
-    let id = planner.sets.alloc(set)
-    if shared { planner.together.insert(key, id) }
-    id
+    planner.sets.alloc(set)
+}
+
+/// The set of the questions the rules ask of a subject, found by its
+/// shape when a source like it has been planned. Directories don't share.
+priv fn Planner.set_for(mut planner: Planner, run: Run, subject: Subject, touched: Touched) -> SetId {
+    let shared = !touched.rules.any(|ruled| run.rules[ruled.rule].scope == .Directory)
+    let shape = std.mem.replace(mut planner.shape, std.bytes.Bytes.new())
+    shape.clear()
+    for ruled in touched.rules {
+        subject.push_shape(run.rules[ruled.rule], ruled.rule, touched.ranges[ruled.from..ruled.from + ruled.count], mut shape)
+    }
+    let known: Option<SetId> = if shared { planner.together.lookup_bytes(shape) } else { .None }
+    let set = known ?? {
+        let made = planner.make_set(run, subject, touched, shared)
+        if shared { planner.together.insert(std.text.from_utf8_lossy(shape), made) }
+        made
+    }
+    planner.shape = shape
+    set
 }
 
 /// What packing a job's questions came to.
@@ -446,6 +478,73 @@ priv fn Planner.pack(mut planner: Planner, run: Run, set: SetId, digest: [u8; 32
     if planner.out.requests.len() == requests { .Answered } else { .Asked }
 }
 
+/// A rule that asks about a source, and where its ranges are among
+/// `Touched.ranges`.
+@derive(Copy)
+priv struct Ruled {
+    rule: RuleId
+    from: u64
+    count: u64
+}
+
+/// The rules that ask about one source, and the ranges each asks about:
+/// all of them, or those a change touched. A planner keeps one and fills
+/// it again for each source.
+priv struct Touched {
+    rules: Vec<Ruled> = []
+    ranges: Vec<Lines> = []
+    /// One rule's ranges, before those no change touched are left out.
+    priv every: Vec<Lines> = []
+}
+
+/// Fills in which of `members` ask about a source of `line_count` lines,
+/// and about which ranges: those `lines` touched.
+priv fn Touched.fill(mut touched: Touched, run: Run, members: [RuleId], line_count: u64, lines: Option<view Changed>) {
+    touched.rules.clear()
+    touched.ranges.clear()
+    for id in members {
+        let from = touched.ranges.len()
+        touched.every.clear()
+        run.rules[id].push_ranges(line_count, WINDOW_LINES, mut touched.every)
+        for range in touched.every {
+            if is_touched(lines, range) { touched.ranges.push(range) }
+        }
+        if touched.ranges.len() > from { touched.rules.push(Ruled { rule: id, from, count: touched.ranges.len() - from }) }
+    }
+}
+
+/// The rules that ask.
+priv fn Touched.rule_ids(touched: Touched) -> Vec<RuleId> {
+    [ruled.rule for ruled in touched.rules]
+}
+
+/// The job that asks `touched` rules about a source whose state has been
+/// written, or settles it from the cache.
+priv fn Planner.job_for(
+    mut planner: Planner, run: Run, move source: Source, group: RuleId, touched: Touched, scan: Scan,
+    lines: Option<view Changed>, expected: Option<Expected>, unjudgeable: bool,
+) -> Job
+    needs { std.sys.Fs }
+    fails { PlanError }
+{
+    let (state_digest, state_len) = planner.states.close(run, group)
+    // A state past every model's limit is skipped before its questions
+    // are made: a file of short lines could make a great many.
+    let too_large = run.config.models.all(|endpoint| state_len[0] / 3 >= endpoint.max_state_tokens)
+    if too_large || unjudgeable {
+        return .Settled { verdicts: skipped_verdicts(touched.rule_ids(), source.path, expected) }
+    }
+    let set = planner.set_for(run, Subject { source, scan, lines }, touched)
+    match planner.pack(run, set, state_digest, state_len) catch { bad => fail .Cache { bad } } {
+        .TooLarge => .Settled { verdicts: skipped_verdicts(touched.rule_ids(), source.path, expected) },
+        .Asked => .Waiting { ask: Ask { source, group, set, state_digest, expected } },
+        .Answered => {
+            let answers = planner.answers[..run.models.len()]
+            .Settled { verdicts: verdicts_for(run, planner.questions, planner.sets[set], answers, source, expected) }
+        },
+    }
+}
+
 /// Plans a source whose state has been written: finds its questions, asks
 /// the cache, and adds its job.
 priv fn Planner.plan_state(
@@ -455,31 +554,10 @@ priv fn Planner.plan_state(
     needs { std.sys.Fs }
     fails { PlanError }
 {
-    let (state_digest, state_len) = planner.states.close(run, group)
-    let ruled: Vec<RuleId> = []
-    let ranges: Vec<Vec<Lines>> = []
-    for id in members {
-        let touched: Vec<Lines> = [range for range in run.rules[id].ranges(scan.line_count, WINDOW_LINES) if is_touched(lines, range)]
-        if touched.is_empty() { continue }
-        ruled.push(id)
-        ranges.push(touched)
-    }
-    // A state past every model's limit is skipped before its questions
-    // are made: a file of short lines could make a great many.
-    let too_large = run.config.models.all(|endpoint| state_len[0] / 3 >= endpoint.max_state_tokens)
-    if too_large || unjudgeable {
-        planner.out.jobs.push(.Settled { verdicts: skipped_verdicts(ruled, source.path, expected) })
-        return
-    }
-    let set = planner.set_for(run, Subject { source, scan, lines }, ruled, ranges)
-    let job: Job = match planner.pack(run, set, state_digest, state_len) catch { bad => fail .Cache { bad } } {
-        .TooLarge => .Settled { verdicts: skipped_verdicts(ruled, source.path, expected) },
-        .Asked => .Waiting { ask: Ask { source, group, set, state_digest, expected } },
-        .Answered => {
-            let answers = planner.answers[..run.models.len()]
-            .Settled { verdicts: verdicts_for(run, planner.questions, planner.sets[set], answers, source, expected) }
-        },
-    }
+    let touched = std.mem.replace(mut planner.touched, Touched {})
+    touched.fill(run, members, scan.line_count, lines)
+    let job = planner.job_for(run, move source, group, touched, scan, lines, expected, unjudgeable)?
+    planner.touched = touched
     planner.out.jobs.push(job)
 }
 
@@ -504,7 +582,7 @@ priv fn Planner.plan_text(mut planner: Planner, run: Run, path: str, lines: Opti
     fails { PlanError }
 {
     let left = std.mem.take(mut planner.governing)
-    let members: Vec<RuleId> = []
+    let members = std.mem.take(mut planner.members)
     while !left.is_empty() {
         let group = take_group(run, mut left, mut members)
         planner.states.open(run, group)?
@@ -514,6 +592,7 @@ priv fn Planner.plan_text(mut planner: Planner, run: Run, path: str, lines: Opti
         planner.plan_state(run, move source, group, members, scan, lines, .None, false)?
     }
     planner.governing = left
+    planner.members = members
 }
 
 /// Adds the jobs of a file that can't be sent, which are reported as
@@ -710,7 +789,13 @@ priv fn plan_share(run: Run, files: Candidates, next: std.sync.Atomic<u64>, stop
         let from = next.fetch_add(PLAN_CHUNK, .Relaxed)
         if from >= files.paths.len() { break }
         let done = try planner.plan_chunk(run, files, from, std.num.min(from + PLAN_CHUNK, files.paths.len()))
-        chunks.push(Chunk { first: from, planned: std.mem.replace(mut planner.out, Planned {}) })
+        // The next chunk is likely the size of this one.
+        let next_out = Planned {
+            jobs: Vec.with_capacity(planner.out.jobs.len()),
+            requests: Vec.with_capacity(planner.out.requests.len()),
+            asked: Vec.with_capacity(planner.out.asked.len()),
+        }
+        chunks.push(Chunk { first: from, planned: std.mem.replace(mut planner.out, next_out) })
         if done is .Err(failure) {
             stopped.store(1, .Relaxed)
             failed = .Some(failure)

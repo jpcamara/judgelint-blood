@@ -240,14 +240,13 @@ priv fn TreeWalk.list(mut walk: TreeWalk, on_disk: str, prefix: str, depth: u64)
     let entries = std.sys.Fs.list(on_disk) catch { std.sys.IoError { .. } => return }
     for entry in entries {
         if walk.skip_hidden && entry.name.starts_with(".") { continue }
-        let below = "$on_disk/${entry.name}"
         let linked = entry.kind == .Symlink
-        let kind = if linked { (walk.followed(below) ?? continue).kind } else { entry.kind }
+        let kind = if linked { (walk.followed("$on_disk/${entry.name}") ?? continue).kind } else { entry.kind }
         if kind != .File && kind != .Dir { continue }
         let path = "$prefix${entry.name}"
-        walk.found.push(Entry { path: path.clone(), is_dir: kind == .Dir })
         let deeper = if walk.max_depth is .Some(most) { depth < most } else { true }
-        if kind == .Dir && deeper && (walk.follow_links || !linked) { walk.enter(below, "$path/", depth + 1) }
+        if kind == .Dir && deeper && (walk.follow_links || !linked) { walk.enter("$on_disk/${entry.name}", "$path/", depth + 1) }
+        walk.found.push(Entry { path, is_dir: kind == .Dir })
     }
 }
 

@@ -89,15 +89,13 @@ pub fn push_numbered(mut out: std.bytes.Bytes, text: [u8], mut scan: Scan) {
     }
 }
 
-/// Ranges of `size` lines that cover a file of `line_count` lines.
-pub fn windows(line_count: u64, size: u64) -> Vec<Lines> {
-    let found: Vec<Lines> = []
+/// Appends ranges of `size` lines that cover a file of `line_count` lines.
+pub fn push_windows(line_count: u64, size: u64, mut into: Vec<Lines>) {
     let first = 1
     while first <= line_count {
-        found.push(Lines { first, last: std.num.min(first + size - 1, line_count) })
+        into.push(Lines { first, last: std.num.min(first + size - 1, line_count) })
         first += size
     }
-    found
 }
 
 /// Whether a range has a judgehint the model should weigh. A directory's

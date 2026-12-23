@@ -352,11 +352,15 @@ pub fn Rule.is_convention(rule: Rule) -> bool {
     rule.asks is .Convention { .. }
 }
 
-/// The ranges to ask about in a source of `line_count` lines: windows of
-/// `size` lines, or the whole file or directory, even an empty one, which
-/// can still break a rule.
-pub fn Rule.ranges(rule: Rule, line_count: u64, size: u64) -> Vec<Lines> {
-    if rule.scope == .Window { windows(line_count, size) } else { [Lines { first: 1, last: std.num.max(line_count, 1) }] }
+/// Appends the ranges to ask about in a source of `line_count` lines:
+/// windows of `size` lines, or the whole file or directory, even an empty
+/// one, which can still break a rule.
+pub fn Rule.push_ranges(rule: Rule, line_count: u64, size: u64, mut into: Vec<Lines>) {
+    if rule.scope == .Window {
+        push_windows(line_count, size, mut into)
+    } else {
+        into.push(Lines { first: 1, last: std.num.max(line_count, 1) })
+    }
 }
 
 /// The probability the code breaks the rule, from the probability of yes.

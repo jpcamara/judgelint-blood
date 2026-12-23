@@ -13,9 +13,12 @@ test "numbers lines and covers the file with windows" {
     let (state, scan) = numbered("one\ntwo\nthree")
     assert state == "1: one\\n2: two\\n3: three\\n"
     assert scan.line_count == 3
-    assert windows(3, 2) == [Lines { first: 1, last: 2 }, Lines { first: 3, last: 3 }]
-    assert windows(3, 40) == [Lines { first: 1, last: 3 }]
-    assert windows(0, 40).is_empty()
+    let found: Vec<Lines> = []
+    push_windows(0, 40, mut found)
+    assert found.is_empty()
+    push_windows(3, 2, mut found)
+    push_windows(3, 40, mut found)
+    assert found == [Lines { first: 1, last: 2 }, Lines { first: 3, last: 3 }, Lines { first: 1, last: 3 }]
 }
 
 test "a line ends at its line feed, with or without a carriage return" {

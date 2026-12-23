@@ -47,6 +47,9 @@ test "rejects bad thresholds and answers that aren't yes or no" {
 }
 
 test "an empty file is one range to a rule about the whole file" {
-    assert test_rule("whole", "scope: file")?.ranges(0, 40) == [Lines { first: 1, last: 1 }]
-    assert test_rule("window", "")?.ranges(0, 40).is_empty()
+    let ranges: Vec<Lines> = []
+    test_rule("window", "")?.push_ranges(0, 40, mut ranges)
+    assert ranges.is_empty()
+    test_rule("whole", "scope: file")?.push_ranges(0, 40, mut ranges)
+    assert ranges == [Lines { first: 1, last: 1 }]
 }
