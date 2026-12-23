@@ -1,0 +1,177 @@
+/// Tests for the project: what it finds and what it will read.
+namespace judgelint
+
+/// The text of `path`, if it's sent.
+fn sent_text(project: Project, path: str) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { ProjectError } {
+    let text = std.bytes.Bytes.new()
+    match project.read_into(path, mut text)? {
+        .Text => .Some(text.into_str_lossy()),
+        .Unsendable { .. } => .None,
+    }
+}
+
+/// Why `path` isn't sent, if it isn't.
+fn unsent(project: Project, path: str) -> Option<Unsendable> needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { ProjectError } {
+    let text = std.bytes.Bytes.new()
+    match project.read_into(path, mut text)? {
+        .Text => .None,
+        .Unsendable { reason } => .Some(reason),
+    }
+}
+
+test "reads only regular files inside the project" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc } {
+        let outside = std.test.TempDir.with_prefix("judgelint")?
+        defer std.test.TempDir.close_quiet(move outside)
+        let secret = write_in(outside.path(), "secret.txt", b"OUTSIDE\n")?
+        let dir = std.test.TempDir.with_prefix("judgelint")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        write_in(root, "app/a.rb", b"inside\n")?
+        std.sys.Fs.symlink("a.rb", "$root/app/same.rb")?
+        std.sys.Fs.symlink(secret, "$root/app/out.rb")?
+        std.sys.Fs.symlink(outside.path(), "$root/linked")?
+        let project = Project.open(Git.in_dir(root), .WorkingTree)?
+        defer Project.close(move project)
+
+        assert sent_text(project, "app/a.rb")? == .Some("inside\n")
+        // A link within is followed.
+        assert sent_text(project, "./app/same.rb")? == .Some("inside\n")
+        for out in ["app/out.rb", "linked/secret.txt", "../secret.txt", secret] {
+            let read: Option<Option<Unsendable>> = try unsent(project, out)
+            assert read is .None || read is .Some(.Some(.Excluded { .. }))
+        }
+        assert unsent(project, "app")? is .Some(.Excluded { .. })
+    }
+}
+
+test "binary and large files" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.test.TempDir.with_prefix("judgelint")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        write_in(root, "blob", b"x\0y")?
+        std.sys.Fs.write("$root/big", Vec.filled(MAX_FILE_BYTES + 1, 'x'))?
+        std.sys.Fs.write("$root/latin.rb", b"caf\xe9\n")?
+        let project = Project.open(Git.in_dir(root), .WorkingTree)?
+        defer Project.close(move project)
+        assert unsent(project, "blob")? is .Some(.Binary)
+        assert unsent(project, "big")? is .Some(.TooLarge)
+        // Text that isn't UTF-8 is sent with a stand-in.
+        assert sent_text(project, "latin.rb")? == .Some("caf\u{fffd}\n")
+        assert is_binary_format("logo.PNG") && is_binary_format("a/b.tar.gz")
+        assert !is_binary_format("a.rb") && !is_binary_format(".png") && !is_binary_format("png")
+    }
+}
+
+test "a config must be a small regular file inside" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc } {
+        let outside = std.test.TempDir.with_prefix("judgelint")?
+        defer std.test.TempDir.close_quiet(move outside)
+        let secret = write_in(outside.path(), "secret.yml", b"token: OUTSIDE\n")?
+        let dir = std.test.TempDir.with_prefix("judgelint")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let project = Project.open(Git.in_dir(root), .WorkingTree)?
+        defer Project.close(move project)
+        assert project.read_config(".judgelint.yml")? is .None
+        std.sys.Fs.symlink(secret, "$root/.judgelint.yml")?
+        let refused = try project.read_config(".judgelint.yml")
+        assert refused is .Err(bad) && bad.message().contains("outside the project") && !bad.message().contains("OUTSIDE")
+        assert read_named_config(secret)? == "token: OUTSIDE\n"
+        assert (try read_named_config("$root/none.yml")) is .Err(.NoConfig { .. })
+        assert (try read_named_config(root)) is .Err(.ConfigNotRegular { .. })
+    }
+}
+
+test "a pull request is read as committed" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.test.TempDir.with_prefix("judgelint")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        write_in(root, "app/a.rb", b"committed\n")?
+        commit_all(root)
+        write_in(root, "app/a.rb", b"written over\n")?
+        write_in(root, "app/new.rb", b"untracked\n")?
+        {
+            let pull_request = Project.open(Git.in_dir(root), .Tracked)?
+            defer Project.close(move pull_request)
+            assert sent_text(pull_request, "app/a.rb")? == .Some("committed\n")
+            assert unsent(pull_request, "app/new.rb")? is .Some(.Ignored)
+        }
+        // The working tree otherwise.
+        let project = Project.open(Git.in_dir(root), .WorkingTree)?
+        defer Project.close(move project)
+        assert sent_text(project, "app/a.rb")? == .Some("written over\n")
+        assert sent_text(project, "app/new.rb")? == .Some("untracked\n")
+    }
+}
+
+test "a path to nothing doesn't lead to a file" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.test.TempDir.with_prefix("judgelint")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        std.sys.Fs.symlink("missing.rb", "$root/link.rb")?
+        std.sys.Fs.symlink("/nowhere/at/all.rb", "$root/out.rb")?
+        let project = Project.open(Git.in_dir(root), .WorkingTree)?
+        defer Project.close(move project)
+        for path in ["link.rb", "out.rb", "missing.rb", "no/such/dir.rb"] {
+            assert unsent(project, path)? is .Some(.Excluded { why }) && why == "$path doesn't lead to a file"
+        }
+    }
+}
+
+test "a file is read by name from its open directory, or the long way" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.test.TempDir.with_prefix("judgelint")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        write_in(root, "app/models/a.rb", b"one\n")?
+        std.sys.Fs.symlink("a.rb", "$root/app/models/same.rb")?
+        std.sys.Fs.symlink("models", "$root/app/linked")?
+        let project = Project.open(Git.in_dir(root), .WorkingTree)?
+        defer Project.close(move project)
+        let models = project.open_dir("app/models")?
+        defer std.os.DirFd.close_quiet(move models)
+        let text = std.bytes.Bytes.new()
+        assert project.read_from_into(models, "app/models/a.rb", mut text)? is .Text && text == b"one\n"
+        assert project.read_from_into(models, "app/models/same.rb", mut text)? is .Text && text == b"one\n"
+        assert project.read_from_into(models, "app/models/none.rb", mut text)? is .Unsendable { .. }
+        // A directory reached through a link isn't opened.
+        let linked = try project.open_dir("app/linked")
+        match move linked {
+            .Ok(opened) => {
+                std.os.DirFd.close_quiet(move opened)
+                assert false
+            },
+            .Err(errno) => assert errno.code == std.os.ELOOP || errno.code == std.os.ENOTDIR,
+        }
+    }
+}
+
+test "patterns find files and directories outside what's hidden" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.test.TempDir.with_prefix("judgelint")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        write_in(root, "app/models/a.rb", b"x\n")?
+        write_in(root, "app/b.rb", b"x\n")?
+        write_in(root, "app/.cache/c.rb", b"x\n")?
+        write_in(root, ".judgelint/rules/r.md", b"x\n")?
+        std.sys.Fs.symlink("app", "$root/linked")?
+        let project = Project.open(Git.in_dir(root), .WorkingTree)?
+        defer Project.close(move project)
+        assert project.expand(["**/*.rb"])? == ["app/b.rb", "app/models/a.rb"]
+        assert project.expand(["app/*.rb", "app/b.rb"])? == ["app/b.rb"]
+        assert project.expand(["app/.cache/*.rb"])? == ["app/.cache/c.rb"]
+        assert project.expand([".judgelint/rules/*.md"])? == [".judgelint/rules/r.md"]
+        // A link at the base of a pattern is walked through; one below it isn't.
+        assert project.expand(["linked/**/*.rb"])? == ["linked/b.rb", "linked/models/a.rb"]
+        assert project.directories("app/*")? == ["app/models"]
+        assert project.directories("*")? == ["app", "linked"]
+        assert project.expand(["missing.rb"])?.is_empty()
+        assert project.expand_arguments(["./app/models", "app/b.rb", "app/b.rb"])? == ["app/models/a.rb", "app/b.rb"]
+        assert project.is_real_directory("app") && !project.is_real_directory("linked") && project.is_directory("linked")
+    }
+}
