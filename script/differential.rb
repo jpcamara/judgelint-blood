@@ -213,15 +213,16 @@ def examples
   write(".judgelint/rules/cohesive/fail/mixed/a.rb", "SMELL\n")
 end
 
-Case = Struct.new(:name, :build, :args, :env, :cache, :wording, :responses, :steps, keyword_init: true)
+Case = Struct.new(:name, :build, :args, :env, :cache, :wording, :responses, :steps, :racing, keyword_init: true)
 CASES = []
 
 # Adds a case: `args` run in the project `build` makes. `cache: true` keeps
 # the cache; `wording:` is where a stderr that differs by design is cut;
+# `racing: true` compares how many requests went out, not which;
 # `steps` are more runs in the same project, each [args, block to run first].
-def add(name, args, build, env: {}, cache: false, wording: nil, responses: nil, steps: [])
+def add(name, args, build, env: {}, cache: false, wording: nil, responses: nil, steps: [], racing: false)
   CASES << Case.new(name: name, build: build, args: args, env: env, cache: cache, wording: wording,
-                    responses: responses, steps: steps)
+                    responses: responses, steps: steps, racing: racing)
 end
 
 FULL = -> { full }
@@ -453,6 +454,23 @@ add("a cache that is a link", [], -> { smelly; write("elsewhere.bin", ""); FileU
 add("a cache cut short", ["-f", "json"], -> { config; rule("smell"); write("app/bad.rb", "SMELL\n") }, cache: true,
     steps: [[["-f", "json"], -> { File.truncate(CACHE, File.size(CACHE) - 5) }], [["-f", "json"], nil]])
 
+# More requests than go out at once: several windows, from several
+# directories, a few files of each smelling.
+MANY = lambda { |**settings|
+  config(**settings)
+  rule("smell")
+  rule("exports", question: "Does this file export one thing?")
+  150.times { |i| write("app/d#{i % 7}/s#{i % 3}/f#{i}.rb", i % 11 == 0 ? "SMELL\n" : "fine #{i}\n") }
+}
+add("many files", ["-f", "json"], -> { MANY.call })
+add("many files, decisions", ["-f", "json"], -> { MANY.call(model: { "protocol" => "decisions", "path" => "/v1/decisions" }) })
+add("many files, one request each rule", [], -> { MANY.call(model: { "batch_size" => 1 }) })
+add("many files, cold then warm", ["-f", "json"], -> { MANY.call }, cache: true,
+    steps: [[["-f", "json"], nil], [["-f", "json"], -> { write("app/d3/s0/f3.rb", "SMELL\n") }]])
+# The Rust version's threads race for the requests that go out before the
+# first failure stops the rest, so only how many there were is compared.
+add("many files, none answered", ["-f", "json"], -> { MANY.call }, responses: [[500, "{}"]], racing: true)
+
 # What YAML is taken and what is refused, in the config and in frontmatter.
 # The two word a refusal differently, so only that there is one is compared.
 ONE_RULE = "---\nquestion: q?\npaths: [\"app/*.rb\"]\n%s\n---\n"
@@ -559,8 +577,10 @@ def differences(kase, rust, blood)
   found = []
   rust.zip(blood).each_with_index do |(a, b), step|
     %i[status out requests cache].each do |part|
-      found << [step, part, a[part], b[part]] unless a[part] == b[part]
+      found << [step, part, a[part], b[part]] unless a[part] == b[part] || (part == :requests && kase.racing)
     end
+    counts = [a[:requests].size, b[:requests].size]
+    found << [step, :"how many requests", *counts] if kase.racing && counts.uniq.size > 1
     ea, eb = cut(a[:err], kase.wording), cut(b[:err], kase.wording)
     found << [step, :err, ea, eb] unless ea == eb
   end
