@@ -12,7 +12,9 @@
 # stderr, the exit status, the requests (as a set: their order is a matter
 # of timing) and the cache file's records are the same. Cases marked
 # `wording:` compare stderr only up to the text named there, where the two
-# word a failure differently by design (see the README).
+# word a failure differently by design (see the README). A case with
+# `stall:` also fails when the Blood binary makes any other request wait
+# for the one the mock holds back.
 
 require "socket"
 require "tmpdir"
@@ -33,8 +35,12 @@ GIT_ENV = {
 # A decision-model endpoint that answers both protocols. A question about a
 # state that mentions SMELL is answered yes with 0.9, one that mentions
 # REFUSE is refused, and the rest get 0.1. `responses` (each [status, body,
-# headers]) answer requests in order instead; the last repeats.
+# headers]) answer requests in order instead; the last repeats. `stall`
+# holds back the one request about a state that mentions STALL: `:slow`
+# answers it after SLOW seconds, `:again` asks for it again after a second.
 class Mock
+  SLOW = 2.0
+
   attr_reader :requests, :port
 
   def initialize
@@ -42,16 +48,28 @@ class Mock
     @port = @server.addr[1]
     @requests = []
     @responses = nil
+    @stall = nil
     @lock = Mutex.new
     @thread = Thread.new { loop { Thread.new(@server.accept) { |client| serve(client) } } }
   end
 
   def base = "http://127.0.0.1:#{@port}"
 
-  def reset(responses = nil)
+  def reset(responses = nil, stall: nil)
     @lock.synchronize do
       @requests = []
       @responses = responses
+      @stall = stall
+    end
+  end
+
+  # How many requests arrived only after the stalled one was let go: after
+  # its answer was written, or after it came back to be answered.
+  def held_up
+    @lock.synchronize do
+      stalled, others = @requests.partition { |r| r[:body].include?("STALL") }
+      released = @stall == :slow ? stalled.first&.fetch(:answered, nil) : stalled[1]&.fetch(:arrived)
+      released ? others.count { |r| r[:arrived] > released } : others.size
     end
   end
 
@@ -65,16 +83,20 @@ class Mock
       headers[name.downcase] = value.strip
     end
     body = client.read(headers.fetch("content-length").to_i)
-    count = @lock.synchronize do
-      @requests << { path: request_line.split[1], body: body,
-                     headers: headers.slice("authorization", "content-type", "accept", "x-team", "x-api-key") }
-      @requests.size
+    request = { path: request_line.split[1], body: body, arrived: Process.clock_gettime(Process::CLOCK_MONOTONIC),
+                headers: headers.slice("authorization", "content-type", "accept", "x-team", "x-api-key") }
+    count, stalled = @lock.synchronize do
+      @requests << request
+      [@requests.size, @stall && body.include?("STALL") ? @requests.count { |r| r[:body].include?("STALL") } : 0]
     end
     status, reply, extra = @responses ? @responses[[count - 1, @responses.size - 1].min] : [200, nil]
+    status, reply, extra = 429, "{}", { "Retry-After" => "1" } if @stall == :again && stalled == 1
+    sleep SLOW if @stall == :slow && stalled == 1
     reply ||= JSON.generate(answers(JSON.parse(body)))
     head = (extra || {}).map { |name, value| "#{name}: #{value}\r\n" }.join
     client.write "HTTP/1.1 #{status} Mock\r\nContent-Type: application/json\r\n#{head}" \
                  "Content-Length: #{reply.bytesize}\r\nConnection: close\r\n\r\n#{reply}"
+    @lock.synchronize { request[:answered] = Process.clock_gettime(Process::CLOCK_MONOTONIC) }
   rescue StandardError
     nil
   ensure
@@ -213,16 +235,17 @@ def examples
   write(".judgelint/rules/cohesive/fail/mixed/a.rb", "SMELL\n")
 end
 
-Case = Struct.new(:name, :build, :args, :env, :cache, :wording, :responses, :steps, :racing, keyword_init: true)
+Case = Struct.new(:name, :build, :args, :env, :cache, :wording, :responses, :steps, :racing, :stall, keyword_init: true)
 CASES = []
 
 # Adds a case: `args` run in the project `build` makes. `cache: true` keeps
 # the cache; `wording:` is where a stderr that differs by design is cut;
 # `racing: true` compares how many requests went out, not which;
+# `stall:` has the mock hold one request back, and counts the others it held up;
 # `steps` are more runs in the same project, each [args, block to run first].
-def add(name, args, build, env: {}, cache: false, wording: nil, responses: nil, steps: [], racing: false)
+def add(name, args, build, env: {}, cache: false, wording: nil, responses: nil, steps: [], racing: false, stall: nil)
   CASES << Case.new(name: name, build: build, args: args, env: env, cache: cache, wording: wording,
-                    responses: responses, steps: steps, racing: racing)
+                    responses: responses, steps: steps, racing: racing, stall: stall)
 end
 
 FULL = -> { full }
@@ -470,6 +493,14 @@ add("many files, cold then warm", ["-f", "json"], -> { MANY.call }, cache: true,
 # The Rust version's threads race for the requests that go out before the
 # first failure stops the rest, so only how many there were is compared.
 add("many files, none answered", ["-f", "json"], -> { MANY.call }, responses: [[500, "{}"]], racing: true)
+# One request is held back. The others go on past it: a place is filled
+# when its request is answered, not when the slowest of a batch is.
+STALLED = lambda {
+  MANY.call
+  write("app/d0/s0/f0.rb", "STALL\n")
+}
+add("many files, one answered slowly", ["-f", "json"], STALLED, stall: :slow)
+add("many files, one sent again after a wait", ["-f", "json"], STALLED, stall: :again)
 
 # What YAML is taken and what is refused, in the config and in frontmatter.
 # The two word a refusal differently, so only that there is one is compared.
@@ -544,7 +575,7 @@ def observe(binary, args, env, cache)
   full_args = cache ? args : args + ["--no-cache"]
   out, err, status = Open3.capture3({ "JUDGELINT_TEST_KEY" => "secret" }.merge(env), binary, *full_args)
   requests = MOCK.requests.map { |r| [r[:path], r[:headers].sort, r[:body]] }.sort
-  { status: status.exitstatus, out: out, err: err, requests: requests, cache: records(CACHE) }
+  { status: status.exitstatus, out: out, err: err, requests: requests, cache: records(CACHE), held_up: MOCK.held_up }
 end
 
 # Everything one binary does in a case's project.
@@ -553,7 +584,7 @@ def run_case(binary, kase)
     dir = File.join(root, "project")
     FileUtils.mkdir_p(dir)
     Dir.chdir(dir) do
-      MOCK.reset(kase.responses)
+      MOCK.reset(kase.responses, stall: kase.stall)
       kase.build.call
       seen = [observe(binary, kase.args, kase.env, kase.cache)]
       kase.steps.each do |args, before|
@@ -579,6 +610,9 @@ def differences(kase, rust, blood)
     %i[status out requests cache].each do |part|
       found << [step, part, a[part], b[part]] unless a[part] == b[part] || (part == :requests && kase.racing)
     end
+    # The port must hold none up. Rust's threads take jobs a few at a time,
+    # so one or two can wait behind the stalled one there; that's reported.
+    found << [step, :"requests held up by the stalled one", a[:held_up], b[:held_up]] if kase.stall && b[:held_up] > 0
     counts = [a[:requests].size, b[:requests].size]
     found << [step, :"how many requests", *counts] if kase.racing && counts.uniq.size > 1
     ea, eb = cut(a[:err], kase.wording), cut(b[:err], kase.wording)
@@ -602,7 +636,8 @@ CASES.each do |kase|
   blood = run_case(BLOOD, kase)
   found = differences(kase, rust, blood)
   if found.empty?
-    puts "ok    #{kase.name}  (exit #{rust.map { |r| r[:status] }.join(', ')}; #{rust.sum { |r| r[:requests].size }} requests)"
+    held = kase.stall ? "; held up: rust #{rust.sum { |r| r[:held_up] }}, blood #{blood.sum { |r| r[:held_up] }}" : ""
+    puts "ok    #{kase.name}  (exit #{rust.map { |r| r[:status] }.join(', ')}; #{rust.sum { |r| r[:requests].size }} requests#{held})"
     next
   end
   failed += 1
