@@ -31,6 +31,7 @@ priv struct Window {
 }
 
 /// What a rule's answers are judged with.
+@derive(Copy)
 priv struct Judging {
     priv run: view Run
     priv questions: view std.arena.Arena<QuestionId, Question>

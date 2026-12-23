@@ -210,6 +210,7 @@ priv fn changed_lines(rule: Rule, lines: Option<view Changed>, range: Lines) -> 
 }
 
 /// What a planner works on: one source, counted, and the lines to ask about.
+@derive(Copy)
 priv struct Subject {
     priv source: view Source
     priv scan: view Scan
@@ -359,6 +360,7 @@ priv fn Planner.set_for(mut planner: Planner, run: Run, subject: Subject, ruled:
 }
 
 /// What packing a job's questions came to.
+@derive(Copy)
 priv enum Packed {
     /// The cache answered every question.
     Answered
@@ -545,6 +547,7 @@ priv fn Planner.governs(mut planner: Planner, run: Run, path: str) -> bool {
 pub const PLAN_CHUNK: u64 = 128
 
 /// The files to plan, and how they were chosen.
+@derive(Copy)
 pub struct Candidates {
     paths: view Vec<str>
     /// What changed, when a change is being checked.
@@ -760,7 +763,7 @@ pub fn Plan.absorb(mut plan: Plan, move shares: Vec<Share>) -> Option<PlanFailur
         let sets_from = plan.sets.len().to_u32()
         for question in move share.questions.values() { plan.questions.alloc(question) }
         for set in move share.sets.values() {
-            for i in 0..set.questions.len() { set.questions[i].index += questions_from }
+            for question in mut set.questions { question.index += questions_from }
             plan.sets.alloc(set)
         }
         for chunk in move share.chunks {

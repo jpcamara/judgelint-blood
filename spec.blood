@@ -17,6 +17,7 @@ pub const SPEC_PATTERNS: [str; 3] = ["**/README.md", "**/CONVENTIONS.md", "**/*.
 priv const UNJUDGED: [str; 4] = ["**/*.md", "**/*.lock", "**/package-lock.json", "**/pnpm-lock.yaml"]
 
 /// A file's frontmatter and what follows it, as places in the file's text.
+@derive(Copy)
 priv struct Split {
     yaml_start: u64
     yaml_end: u64

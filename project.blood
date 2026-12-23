@@ -127,6 +127,7 @@ priv linear enum Opened {
 }
 
 /// What a descriptor held.
+@derive(Copy)
 priv enum Loaded {
     Bytes
     TooLarge
@@ -235,7 +236,8 @@ priv fn TreeWalk.followed(walk: TreeWalk, on_disk: str) -> Option<std.sys.Stat> 
 /// Files and directories are found, following a link to see which it leads
 /// to. Broken links, sockets and the like are neither.
 priv fn TreeWalk.list(mut walk: TreeWalk, on_disk: str, prefix: str, depth: u64) needs { std.sys.Fs } {
-    let entries = std.sys.Fs.list(on_disk) catch { _ => return }
+    // A directory that can't be listed has nothing to check.
+    let entries = std.sys.Fs.list(on_disk) catch { std.sys.IoError { .. } => return }
     for entry in entries {
         if walk.skip_hidden && entry.name.starts_with(".") { continue }
         let below = "$on_disk/${entry.name}"
@@ -581,8 +583,8 @@ pub fn Project.read_text_into(project: Project, path: str, held: Option<Held>, m
     needs { std.sys.Fs, std.sys.Process, std.os.Libc }
     fails { ProjectError }
 {
-    let contents = if held is .Some(held) && path[..name_start(path)] == held.name {
-        project.read_from_into(held.dir, path, mut into)?
+    let contents = if held is .Some(open) && path[..name_start(path)] == open.name {
+        project.read_from_into(open.dir, path, mut into)?
     } else {
         project.read_into(path, mut into)?
     }

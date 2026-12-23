@@ -66,10 +66,10 @@ pub struct Question {
 /// The lines asked about: "lines 41-80", or the changed ones, as "line 7" or
 /// "lines 3, 7-9".
 priv fn span(lines: Lines, changed: Option<Vec<u64>>) -> str {
-    let Some(changed) = changed else { return "lines ${lines.first}-${lines.last}" }
-    if changed.len() == 1 { return "line ${changed[0]}" }
+    let Some(touched) = changed else { return "lines ${lines.first}-${lines.last}" }
+    if touched.len() == 1 { return "line ${touched[0]}" }
     let runs: Vec<Lines> = []
-    for line in changed {
+    for line in touched {
         let extends = !runs.is_empty() && runs[runs.len() - 1].last + 1 == line
         if extends { runs[runs.len() - 1].last = line } else { runs.push(Lines { first: line, last: line }) }
     }
@@ -133,9 +133,9 @@ priv fn form_for(rule: Rule, lines: Lines, kind: QuestionKind, move places: Opti
     match kind {
         .Excuse => .YesNo { yes_means: .Some(EXCUSED), no_means: .Some(NOT_EXCUSED) },
         .Where => {
-            let places = places ?? ["L$line" for line in lines.first..lines.last + 1]
-            let options = Vec.with_capacity<ChoiceOption>(places.len())
-            for name in move places { options.push(ChoiceOption { name, about: .None }) }
+            let names = places ?? ["L$line" for line in lines.first..lines.last + 1]
+            let options = Vec.with_capacity<ChoiceOption>(names.len())
+            for name in move names { options.push(ChoiceOption { name, about: .None }) }
             .Choice { options }
         },
         .Verdict => if rule.is_convention() {
@@ -220,7 +220,3 @@ pub fn Question.is_choice(question: Question) -> bool {
     question.form is .Choice { .. }
 }
 
-/// How many options a choice has; none for yes or no.
-pub fn Question.option_count(question: Question) -> u64 {
-    if question.form is .Choice { options } { options.len() } else { 0 }
-}

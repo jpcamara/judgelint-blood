@@ -33,6 +33,7 @@ pub fn SendError.message(error: SendError) -> str {
 }
 
 /// What a run sends from: its plan, and where each model's requests go.
+@derive(Copy)
 priv struct Sending {
     run: view Run
     plan: view Plan

@@ -19,7 +19,7 @@ priv fn read_yes(protocol: Protocol, data: str, questions: [Question]) -> Vec<Op
     let table: std.arena.Arena<QuestionId, Question> = std.arena.Arena.from_vec(questions.to_vec())
     protocol.read_answers(data, table, table.ids(), mut answers)?
     let firsts: Vec<Option<f64>> = []
-    for i in 0..answers.len() {
+    for i in 0..questions.len {
         firsts.push(if answers.get(i) is .Some(values) { .Some(values[0]) } else { .None })
     }
     firsts
@@ -153,5 +153,5 @@ test "answers are kept by question, with gaps" {
     answers.clear()
     answers.push(.None)
     answers.push(.Some([0.5]))
-    assert answers.len() == 2 && answers.get(1) == .Some([0.5])
+    assert answers.get(0) == .None && answers.get(1) == .Some([0.5]) && answers.get(2) == .None
 }

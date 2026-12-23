@@ -150,10 +150,6 @@ pub fn Answers.with_len(count: u64) -> Answers {
     Answers { spans: Vec.filled(count, .None), values: [] }
 }
 
-pub fn Answers.len(answers: Answers) -> u64 {
-    answers.spans.len()
-}
-
 /// Forgets every question, keeping the room.
 pub fn Answers.clear(mut answers: Answers) {
     answers.spans.clear()
@@ -332,7 +328,7 @@ priv fn set_choice(
         .Decisions => .Array,
     }
     let probabilities = member(answer, "probabilities")
-    let kind: Option<std.json.Kind> = if probabilities is .Some(at) { try at.kind() } else { .None }
+    let kind: Option<std.json.Kind> = if probabilities is .Some(found) { try found.kind() } else { .None }
     if kind != .Some(wanted) { fail .NoChoice { key: question.key.clone(), shown: shown(answer) } }
     let given = probabilities ?? fail .NoChoice { key: question.key.clone(), shown: shown(answer) }
     let read = match protocol {

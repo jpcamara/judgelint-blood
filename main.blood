@@ -69,6 +69,14 @@ priv fn Session.dispatch(mut session: Session, move command: Command) -> u8
     }
 }
 
+/// Tells the user why the run failed, and what it cost before it did.
+priv fn Session.report(session: Session, error: CommandError) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("${session.err_paint.call("judgelint:", .BoldRed)} ${clean(error.message())}")
+    // Requests that succeeded before the failure are still billed.
+    if session.usage.requests > 0 { session.cost_line() }
+    2
+}
+
 /// Runs judgelint with `args`, the command line after the program's name,
 /// and returns its exit status: 0 clean, 1 violations or missed examples,
 /// 2 a usage or config error.
@@ -83,10 +91,6 @@ pub fn run(args: [std.bytes.Bytes]) -> u8
         .Ok(given) => given,
         .Err(usage) => return cli.report(move usage),
     }
-    if options.version {
-        let _ = try std.sys.Stdio.write_out("judgelint $VERSION\n")
-        return 0
-    }
     let session = Session {
         format: options.format,
         model: options.model,
@@ -96,16 +100,19 @@ pub fn run(args: [std.bytes.Bytes]) -> u8
         paint: Paint.for_stream(std.sys.Stdio.is_tty(1)),
         err_paint: Paint.for_stream(std.sys.Stdio.is_tty(2)),
     }
-    let status = try session.dispatch(move command)
-    let _ = try session.out.flush()
+    let status = try {
+        if options.version {
+            session.out.write_str("judgelint $VERSION\n") catch { cause => fail CommandError.Output { cause } }
+            0
+        } else {
+            session.dispatch(move command)?
+        }
+    }
+    // What's been reported is written out before a failure is.
+    let written = try session.out.flush()
     match status {
-        .Ok(code) => code,
-        .Err(error) => {
-            std.sys.Stdio.eprintln("${session.err_paint.call("judgelint:", .BoldRed)} ${clean(error.message())}")
-            // Requests that succeeded before the failure are still billed.
-            if session.usage.requests > 0 { session.cost_line() }
-            2
-        },
+        .Ok(code) => if written is .Err(cause) { session.report(.Output { cause }) } else { code },
+        .Err(error) => session.report(error),
     }
 }
 

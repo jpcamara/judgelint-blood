@@ -14,6 +14,7 @@ pub enum Format {
 }
 
 /// Writes reports about `rules` in one format.
+@derive(Copy)
 pub struct Reporter {
     format: Format
     /// Colors the text format; the others are never colored.
@@ -22,6 +23,7 @@ pub struct Reporter {
 }
 
 /// How many verdicts came out each way.
+@derive(Copy)
 priv struct Tally {
     priv violation: u64 = 0
     priv uncertain: u64 = 0

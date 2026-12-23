@@ -41,7 +41,7 @@ test "a convention is a choice and asks where" {
     assert place.form is .Choice { options } && options == [
         ChoiceOption { name: "L41", about: .None }, ChoiceOption { name: "L42", about: .None },
     ]
-    assert Question.new(rule, Lines { first: 1, last: 3 }, .Where, .None, .None).option_count() == 3
+    assert Question.new(rule, Lines { first: 1, last: 3 }, .Where, .None, .None).form is .Choice { options } && options.len() == 3
 }
 
 test "a question is filed under a digest of its wording, as the Rust version computed it" {

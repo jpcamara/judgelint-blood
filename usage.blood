@@ -3,6 +3,7 @@
 namespace judgelint
 
 /// What a run has asked of its models so far.
+@derive(Copy)
 pub struct Usage {
     requests: u64 = 0
     input_tokens: u64 = 0

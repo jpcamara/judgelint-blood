@@ -6,7 +6,6 @@ priv const TEST_CACHE: str = "/project/.judgelint/cache.bin"
 /// What a newly opened cache at `path` holds under `key`.
 priv fn saved(path: str, key: [u8]) -> Option<Vec<f64>> needs { std.sys.Fs } fails { CacheError } {
     let cache = Cache.open(.Some(path.clone()))?
-    let added = Cache.Additions {}
     defer Cache.close(move cache)
     let values: Vec<f64> = []
     if cache.get_into(mut Cache.Reader {}, key, mut values)? { .Some(values) } else { .None }
@@ -89,7 +88,6 @@ test "runs that share a cache keep each other's answers" {
             second.put(mut second_added, b, [0.2])?
             second.flush(mut second_added)?
             let third = Cache.open(.Some(TEST_CACHE))?
-            let third_added = Cache.Additions {}
             defer Cache.close(move third)
             first.put(mut first_added, c, [0.3])?
             first.flush(mut first_added)?
@@ -168,7 +166,6 @@ test "many answers over two runs" {
             cache.flush(mut added)?
         }
         let cache = Cache.open(.Some(TEST_CACHE))?
-        let added = Cache.Additions {}
         defer Cache.close(move cache)
         let values: Vec<f64> = []
         let reader = Cache.Reader {}
