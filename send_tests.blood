@@ -2,8 +2,8 @@
 namespace judgelint
 
 test "a file that changes or goes after planning is not sent" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Fixed, std.os.Libc, std.tasks.PoolTasks } {
-        provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc, std.tasks.PoolTasks } {
+        provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, http.LiteralLookup, std.sys.TlsRoots.Empty } {
             let dir = std.test.TempDir.with_prefix("judgelint")?
             defer std.test.TempDir.close_quiet(move dir)
             let config = test_config("")?
@@ -97,8 +97,8 @@ test "a request with no response is sent again after two seconds, four and eight
 }
 
 test "nothing listening fails the run once, at once, and nothing is cached" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.os.Libc, std.tasks.PoolTasks } {
-        provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc, std.tasks.PoolTasks } {
+        provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, http.LiteralLookup, std.sys.TlsRoots.Empty } {
             let dir = std.test.TempDir.with_prefix("judgelint")?
             defer std.test.TempDir.close_quiet(move dir)
             let config = test_config("")?
@@ -120,7 +120,7 @@ test "nothing listening fails the run once, at once, and nothing is cached" {
             let started = std.sys.Clock.now()
             let sent = try send(run, mut plan, mut usage)
             assert sent is .Err(.Ask { bad: .Unreachable { .. } })
-            // Sent again, it would have waited two seconds first.
+            // Sent again, it would have waited two seconds of the test's clock first.
             assert std.sys.Clock.now() - started < 1_000_000_000
             assert usage.requests == 0
             assert !(std.sys.Fs.exists(cache_path) ?? false)

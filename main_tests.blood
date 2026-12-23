@@ -11,8 +11,8 @@ priv fn run_with(args: [str]) -> u8
 }
 
 test "the version is printed and nothing else is done" {
-    provide { std.sys.Fs.Empty, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Process.Test, std.os.Libc, std.tasks.PoolTasks } {
-        provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty } {
+    provide { std.sys.Fs.Empty, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Process.Test, std.os.Libc, std.tasks.PoolTasks } {
+        provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, http.LiteralLookup, std.sys.TlsRoots.Empty } {
             assert run_with(["--version"]) == 0
             assert std.sys.Stdio.Capture.stdout_text()? == "judgelint 0.2.4\n"
             assert std.sys.Stdio.Capture.stderr_text()? == ""
@@ -21,8 +21,8 @@ test "the version is printed and nothing else is done" {
 }
 
 test "providers lists each provider on a line" {
-    provide { std.sys.Fs.Empty, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Process.Test, std.os.Libc, std.tasks.PoolTasks } {
-        provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty } {
+    provide { std.sys.Fs.Empty, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Process.Test, std.os.Libc, std.tasks.PoolTasks } {
+        provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, http.LiteralLookup, std.sys.TlsRoots.Empty } {
             assert run_with(["providers"]) == 0
             let out = std.sys.Stdio.Capture.stdout_text()?
             assert out.starts_with("typesafe      jev-latest")
@@ -33,8 +33,8 @@ test "providers lists each provider on a line" {
 }
 
 test "init writes CONVENTIONS.md once and says what's next" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Process.Test, std.os.Libc, std.tasks.PoolTasks } {
-        provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Process.Test, std.os.Libc, std.tasks.PoolTasks } {
+        provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, http.LiteralLookup, std.sys.TlsRoots.Empty } {
             assert run_with(["init"]) == 0
             assert std.sys.Stdio.Capture.stdout_text()? == "create  CONVENTIONS.md\n"
             assert std.sys.Stdio.Capture.stderr_text()?.starts_with("Next: set TYPESAFE_API_KEY")
@@ -47,8 +47,8 @@ test "init writes CONVENTIONS.md once and says what's next" {
 }
 
 test "arguments that can't be read are status 2, with why on stderr" {
-    provide { std.sys.Fs.Empty, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Process.Test, std.os.Libc, std.tasks.PoolTasks } {
-        provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty } {
+    provide { std.sys.Fs.Empty, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Process.Test, std.os.Libc, std.tasks.PoolTasks } {
+        provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, http.LiteralLookup, std.sys.TlsRoots.Empty } {
             let refused: Vec<Vec<str>> = [["--format", "nope"], ["--base", "main", "--pr"], ["rules", "--pr"], ["--no-such-flag"]]
             for args in refused {
                 std.sys.Stdio.Capture.clear_stderr()
@@ -61,7 +61,7 @@ test "arguments that can't be read are status 2, with why on stderr" {
 }
 
 test "a report that can't be written fails the run" {
-    provide { std.sys.Fs.Empty, std.sys.Stdio.BrokenPipe, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Process.Test, std.os.Libc, std.tasks.PoolTasks } {
-        provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty } { assert run_with(["providers"]) == 2 }
+    provide { std.sys.Fs.Empty, std.sys.Stdio.BrokenPipe, std.sys.Env.Test, std.sys.Process.Test, std.os.Libc, std.tasks.PoolTasks } {
+        provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, http.LiteralLookup, std.sys.TlsRoots.Empty } { assert run_with(["providers"]) == 2 }
     }
 }

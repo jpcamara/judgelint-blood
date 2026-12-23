@@ -342,6 +342,8 @@ priv struct Sender {
     /// The failure of the earliest request that failed. After one, no
     /// more requests are started: a dead endpoint fails the run once.
     priv failed: Option<SendFailure> = .None
+    /// Why the wait for responses ended early, when it did.
+    priv broken: Option<std.sys.IoError> = .None
 }
 
 /// Notes the failure of the request at `at`, unless an earlier one is noted.
@@ -639,8 +641,7 @@ priv fn send_part(sending: Sending, lanes: [std.sync.Channel<Ready>], part: u64)
         return .None
     }
     let sender = Sender {}
-    // It's no request's failure: any request's is reported before it.
-    if (try sender.send_all(sending, lanes)) is .Err(cause) { sender.fail_at(sending.plan.requests.len(), .Reactor { cause }) }
+    if (try sender.send_all(sending, lanes)) is .Err(cause) { sender.broken = .Some(cause) }
     // The windows still on their way are never sent.
     for lane in lanes { lane.close() }
     .Some(sender)
@@ -666,11 +667,12 @@ pub fn send(run: Run, mut plan: Plan, mut usage: Usage)
     let parts = std.tasks.run_workers<Option<Sender>>(lanes.len() + 1) { part => send_part(sending, lanes, part) }
     for lane in move lanes { std.sync.Channel.release(move lane) }
     for part in move parts {
-        let Sender { settled, added, usage: used, failed, .. } = part ?? continue
+        let Sender { settled, added, usage: used, failed, broken, .. } = part ?? continue
         let saved = try run.cache.flush(mut added)
         for settlement in move settled { plan.jobs.set_at(settlement.job, .Settled { verdicts: settlement.verdicts }) }
         usage.absorb(used)
         if failed is .Some(failure) { fail failure.error }
+        if broken is .Some(cause) { fail .Reactor { cause } }
         if saved is .Err(bad) { fail .Cache { bad } }
     }
 }
