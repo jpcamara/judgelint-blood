@@ -3,7 +3,7 @@ namespace judgelint
 
 test "a file that changes or goes after planning is not sent" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Fixed, std.os.Libc, std.tasks.PoolTasks } {
-        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty } {
             let dir = std.test.TempDir.with_prefix("judgelint")?
             defer std.test.TempDir.close_quiet(move dir)
             let config = test_config("")?
@@ -30,7 +30,7 @@ test "a file that changes or goes after planning is not sent" {
                 let usage = Usage {}
                 let sent = try send(run, mut plan, mut usage)
                 assert sent is .Err(.Changed { path }) && path == "app/a.rb"
-                assert usage.requests == 0 && http.ClientStubCtrl.requests().is_empty()
+                assert usage.requests == 0
                 assert !(std.sys.Fs.exists(cache_path) ?? false)
             }
         }

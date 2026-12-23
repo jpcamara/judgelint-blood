@@ -212,7 +212,7 @@ priv fn guard_cost(run: Run, plan: Plan) fails { CommandError } {
 
 /// Checks the keys and the cost, then sends what the plan asks.
 priv fn Session.ask(mut session: Session, run: Run, mut plan: Plan)
-    needs { http.Client, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc }
+    needs { http.HostLookup, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.os.Libc }
     fails { CommandError }
 {
     check_keys(run, plan)?
@@ -254,7 +254,7 @@ pub struct Limits {
 
 /// Checks the files the specs govern, or those named.
 pub fn Session.check(mut session: Session, limits: Limits) -> u8
-    needs { http.Client, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc }
+    needs { http.HostLookup, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.os.Libc }
     fails { CommandError }
 {
     let git = Git.from_dir(".")
@@ -293,7 +293,7 @@ priv fn Session.judge(
     mut session: Session, limits: Limits, project: Project, config: Config, rules: std.arena.Arena<RuleId, Rule>,
     changes: Option<Changes>, cache: Cache, move no_cache: Option<Cache.Error>,
 ) -> u8
-    needs { http.Client, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc }
+    needs { http.HostLookup, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.os.Libc }
     fails { CommandError }
 {
     let candidates = check_paths(project, rules, limits.paths, changes)?
@@ -342,7 +342,7 @@ priv fn rules_named(move rules: std.arena.Arena<RuleId, Rule>, ids: [str]) -> st
 
 /// Judges each rule's examples and reports what the models get wrong.
 pub fn Session.test(mut session: Session, ids: [str]) -> u8
-    needs { http.Client, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc }
+    needs { http.HostLookup, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.os.Libc }
     fails { CommandError }
 {
     let project = Project.open(Git.from_dir("."), .WorkingTree) catch { bad => fail .Project { bad } }

@@ -53,7 +53,7 @@ priv struct Cli {
 
 /// Runs the command the arguments name.
 priv fn Session.dispatch(mut session: Session, move command: Command) -> u8
-    needs { http.Client, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc }
+    needs { http.HostLookup, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.os.Libc }
     fails { CommandError }
 {
     match move command {
@@ -83,7 +83,7 @@ priv fn Session.report(session: Session, error: CommandError) -> u8 needs { std.
 /// and returns its exit status: 0 clean, 1 violations or missed examples,
 /// 2 a usage or config error.
 pub fn run(args: [std.bytes.Bytes]) -> u8
-    needs { http.Client, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc }
+    needs { http.HostLookup, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.os.Libc }
 {
     let parsed = try {
         let found = cli.matches_bytes(cli.describe<Cli>("judgelint"), args)?
@@ -118,14 +118,22 @@ pub fn run(args: [std.bytes.Bytes]) -> u8
     }
 }
 
-/// Runs judgelint on the machine it's started on. Models on this machine
-/// are reached over plain http, and a connection stays open to a host for
-/// each request in flight.
+/// How long a host's addresses are kept before it's looked up again, in
+/// nanoseconds: a run asks for them once a request.
+priv const HOST_TTL: u64 = 60_000_000_000
+
+/// Runs judgelint on the machine it's started on.
 pub fn main() -> u8 {
-    let allowed = http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true).with_max_idle_per_host(REQUESTS_AT_ONCE)
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         // A reader that stops reading is a write that fails, not a signal.
         std.sys.Process.ignore_sigpipe()
-        provide { http.DnsLookup, http.Client.Reactor(allowed) } { run(std.os.args_bytes().view_of()) }
+        let status = try { provide { http.DnsLookup, http.HostLookup.Cached(HOST_TTL) } { run(std.os.args_bytes().view_of()) } }
+        match status {
+            .Ok(code) => code,
+            .Err(cause) => {
+                std.sys.Stdio.eprintln("judgelint: ${cause.kind.message()}")
+                2
+            },
+        }
     }
 }

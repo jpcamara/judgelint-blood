@@ -147,6 +147,7 @@ pub fn Client.cache_label(client: Client) -> str needs { std.sys.Env } fails { C
 /// A client's request without its body: where it goes and the headers it carries.
 pub struct Target {
     priv request: http.ClientRequest
+    priv secure: bool
 }
 
 /// The header that carries the key, when the endpoint takes one and it's set.
@@ -173,7 +174,9 @@ pub fn Client.target(client: Client) -> Target needs { std.sys.Env } fails { Cli
         total_ms: 2 * TIMEOUT_MILLIS,
         idle_ms: TIMEOUT_MILLIS,
     }
-    let request = http.ClientRequest.post(client.url()?).with_timeout(timeout).with_max_response_bytes(MAX_RESPONSE_BYTES)
+    let url = client.url()?
+    let secure = (try std.url.parse(url)) is .Ok(parsed) && parsed.scheme.eq_ignore_ascii_case("https")
+    let request = http.ClientRequest.post(url).with_timeout(timeout)
     if client.key_header() is .Some(header) {
         request = request.with_header(header.name, header.value) catch { _ => fail .BadKey { label } }
     }
@@ -185,7 +188,12 @@ pub fn Client.target(client: Client) -> Target needs { std.sys.Env } fails { Cli
     for header in move headers {
         request = request.with_header(header.name, header.value) catch { _ => fail .BadHeader { name: header.name, label } }
     }
-    Target { request }
+    Target { request, secure }
+}
+
+/// Whether the target is reached over https.
+pub fn Target.is_secure(target: Target) -> bool {
+    target.secure
 }
 
 /// A request carrying `body` to the target.
