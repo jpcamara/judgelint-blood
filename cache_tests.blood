@@ -272,3 +272,37 @@ test "a cache cut short while it's read is an error" {
         assert read is .Err(.Changed { .. })
     }
 }
+
+test "a run that saves twice keeps both, and what another run saved between" {
+    provide { std.sys.MemFs } {
+        let cache = Cache.open(.Some(TEST_CACHE))?
+        defer Cache.close(move cache)
+        let added = Cache.Additions {}
+        cache.put(mut added, alike(1), [0.1])?
+        cache.flush(mut added)?
+        save(TEST_CACHE, alike(2), [0.2])?
+        cache.put(mut added, alike(3), [0.3])?
+        cache.flush(mut added)?
+        assert saved(TEST_CACHE, alike(1))? == .Some([0.1])
+        assert saved(TEST_CACHE, alike(2))? == .Some([0.2])
+        assert saved(TEST_CACHE, alike(3))? == .Some([0.3])
+    }
+}
+
+test "a cache cut short between a run's saves isn't written to" {
+    provide { std.sys.MemFs } {
+        let cache = Cache.open(.Some(TEST_CACHE))?
+        defer Cache.close(move cache)
+        let added = Cache.Additions {}
+        cache.put(mut added, alike(1), [0.1])?
+        cache.flush(mut added)?
+        {
+            let file = std.sys.Fs.open(TEST_CACHE, .ReadWrite)?
+            defer std.sys.Fs.close_quiet(move file)
+            std.sys.Fs.truncate(file, 20)?
+        }
+        cache.put(mut added, alike(2), [0.2])?
+        let flushed = try cache.flush(mut added)
+        assert flushed is .Err(.Changed { .. })
+    }
+}

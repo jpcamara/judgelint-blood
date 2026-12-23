@@ -88,6 +88,8 @@ pub struct Cache.Reader {
 /// The answers a run adds, until they're written to the cache file.
 pub struct Cache.Additions {
     priv records: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Where the records this run last wrote out end in the file.
+    priv saved_to: u64 = 0
 }
 
 /// The key an answer is stored under.
@@ -99,14 +101,6 @@ pub fn Cache.key(question_digest: str, state_digest: str, model: str) -> [u8; 32
     hash.update(":")
     hash.update(model)
     hash.finish()
-}
-
-/// Where the record after the one at `at` starts, when a whole record is there.
-priv fn next_record(bytes: [u8], at: u64) -> Option<u64> {
-    if at + RECORD_HEAD > bytes.len { return .None }
-    let count = std.bytes.load_u32_le(bytes, at + 32).to_u64()
-    let next = at + RECORD_HEAD + count * 8
-    if next > bytes.len || count >= COUNT_LIMIT { .None } else { .Some(next) }
 }
 
 /// Makes the block hold the `len` bytes of `store` at `at`, reading that
@@ -122,6 +116,19 @@ priv fn Cache.Reader.hold(mut reader: Cache.Reader, store: std.os.Fd, at: u64, l
     reader.block.len() >= len
 }
 
+/// Where the record after the one at `at` starts, when a whole record is
+/// there in the `length` bytes of `store`. The block then holds its key
+/// and count.
+priv fn Cache.Reader.next_record(mut reader: Cache.Reader, store: std.os.Fd, at: u64, length: u64) -> Option<u64>
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    if at + RECORD_HEAD > length || !reader.hold(store, at, RECORD_HEAD, INDEX_BLOCK)? { return .None }
+    let count = std.bytes.load_u32_le(reader.block, at - reader.from + 32).to_u64()
+    let next = at + RECORD_HEAD + count * 8
+    if next > length || count >= COUNT_LIMIT { .None } else { .Some(next) }
+}
+
 /// Where each whole record of the `length` bytes of `store` is, and where
 /// the last one ends. An empty file is an empty cache. None when the file
 /// isn't a cache.
@@ -132,10 +139,7 @@ priv fn index_store(store: std.os.Fd, length: u64) -> Option<(Vec<Cache.Entry>, 
     if !headed { return .None }
     let index: Vec<Cache.Entry> = []
     let at = CACHE_HEADER.len()
-    while at + RECORD_HEAD <= length && reader.hold(store, at, RECORD_HEAD, INDEX_BLOCK)? {
-        let count = std.bytes.load_u32_le(reader.block, at - reader.from + 32).to_u64()
-        let next = at + RECORD_HEAD + count * 8
-        if next > length || count >= COUNT_LIMIT { break }
+    while reader.next_record(store, at, length)? is .Some(next) {
         index.push(Cache.Entry { head: std.bytes.load_u64_le(reader.block, at - reader.from), at })
         at = next
     }
@@ -241,22 +245,18 @@ pub fn Cache.put(cache: Cache, mut added: Cache.Additions, key: [u8], values: [f
 }
 
 /// Where the last whole record in the file open as `file` ends, reading on
-/// from `from`: a place one is known to end, or 0, before the header.
+/// from `from`: a place one is known to end, or 0, before the header. A
+/// file shorter than a header has none. None when the file isn't a cache.
 priv fn whole_records_end(file: std.os.Fd, from: u64, length: u64) -> Option<u64> needs { std.sys.Fs } fails { std.sys.IoError } {
-    let start = std.num.max(from, CACHE_HEADER.len())
-    if length < start { return .Some(0) }
-    let rest = std.bytes.Bytes.with_capacity(length - start + CACHE_HEADER.len())
+    let at = std.num.max(from, CACHE_HEADER.len())
+    if length < at { return .Some(0) }
+    let reader = Cache.Reader {}
     if from == 0 {
-        std.sys.Fs.read_at(file, 0, CACHE_HEADER.len(), mut rest)?
-        if !std.bytes.starts_with(rest, CACHE_HEADER) { return .None }
-    } else {
-        rest.push_str(CACHE_HEADER)
+        let headed = reader.hold(file, 0, CACHE_HEADER.len(), INDEX_BLOCK)? && std.bytes.starts_with(reader.block, CACHE_HEADER)
+        if !headed { return .None }
     }
-    // `rest` holds a header and then the records from `start` on.
-    std.sys.Fs.read_at(file, start, length - start, mut rest)?
-    let at = CACHE_HEADER.len()
-    while next_record(rest, at) is .Some(next) { at = next }
-    .Some(start + at - CACHE_HEADER.len())
+    while reader.next_record(file, at, length)? is .Some(next) { at = next }
+    .Some(at)
 }
 
 /// Appends the added records to the cache file open as `file`. Another run
@@ -277,8 +277,11 @@ priv fn Cache.append(cache: Cache, mut added: Cache.Additions, file: std.os.Fd, 
     } else {
         false
     }
-    if replaced || now.len < cache.end { fail .Changed { path: path.clone() } }
-    let whole = whole_records_end(file, cache.end, now.len) catch { cause => fail .Unsaved { cause } }
+    // What was indexed and what this run wrote since are whole records;
+    // a file that no longer holds them isn't the one they went to.
+    let known = std.num.max(cache.end, added.saved_to)
+    if replaced || now.len < known { fail .Changed { path: path.clone() } }
+    let whole = whole_records_end(file, known, now.len) catch { cause => fail .Unsaved { cause } }
     let end = whole ?? fail .NotCache { path: path.clone(), saving: true }
     try {
         if end != now.len { std.sys.Fs.truncate(file, end)? }
@@ -290,6 +293,7 @@ priv fn Cache.append(cache: Cache, mut added: Cache.Additions, file: std.os.Fd, 
     } catch {
         cause => fail .Unsaved { cause },
     }
+    added.saved_to = end + added.records.len()
     added.records.clear()
 }
 
