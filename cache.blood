@@ -157,6 +157,11 @@ pub fn Cache.open(move path: Option<str>) -> Cache needs { std.sys.Fs } fails { 
     Cache { path, store: .Some(move store), bytes, slots, end, pending: std.bytes.Bytes.new() }
 }
 
+/// Whether earlier runs left no answers, so there's nothing to look up.
+pub fn Cache.is_empty(cache: Cache) -> bool {
+    cache.slots.is_empty()
+}
+
 /// Fills `values` with the probabilities stored under `key`, and says
 /// whether there were any.
 pub fn Cache.get_into(cache: Cache, key: [u8], mut values: Vec<f64>) -> bool {

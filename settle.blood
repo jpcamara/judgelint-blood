@@ -1,0 +1,238 @@
+/// Turns the models' answers into verdicts. A window's probability of a
+/// violation is the average of its verdict over the models, and its place
+/// is the line or file the models' "where" answers agree on. A rule's
+/// verdict is its worst window.
+namespace judgelint
+
+/// A finding names a line or file when it gets at least this share of the
+/// "where" answer.
+priv const PLACE_AT: f64 = 0.5
+
+/// A place in the list of every question a run asks.
+@derive(Copy, Eq, std.arena.Ordinal)
+pub struct QuestionId {
+    index: u32
+}
+
+/// A rule, and how many of a set's questions are its own.
+@derive(Copy)
+pub struct RuleQuestions {
+    rule: RuleId
+    count: u64
+}
+
+/// A file's questions by rule, and all of them in order. Files of the same
+/// shape share one.
+pub struct QuestionSet {
+    by_rule: Vec<RuleQuestions>
+    questions: Vec<QuestionId>
+}
+
+/// One range's averaged answers: the probability it breaks the rule, and
+/// where, when the models are sure enough of one line or file.
+priv struct Window {
+    priv lines: Lines
+    priv probability: f64
+    priv place: Option<str>
+}
+
+/// What a rule's answers are judged with.
+priv struct Judging {
+    priv run: view Run
+    priv questions: view std.arena.Arena<QuestionId, Question>
+    priv source: view Source
+    priv rule: RuleId
+}
+
+/// The place with at least PLACE_AT of the summed "where" probabilities.
+pub fn agreed(spread: [f64]) -> Option<u64> {
+    if spread.is_empty() { return .None }
+    let total = 0.0
+    let best = 0
+    for i in 0..spread.len() {
+        total += spread[i]
+        if spread[i] > spread[best] { best = i }
+    }
+    if total > 0.0 && spread[best] / total >= PLACE_AT { .Some(best) } else { .None }
+}
+
+/// The line a place names: 12 for "L12".
+priv fn line_of(place: str) -> Option<u64> {
+    if !place.starts_with("L") { return .None }
+    let line: Option<u64> = try std.num.parse_u64(place[1..])
+    line
+}
+
+/// The share of the summed "where" probabilities on `lines`, or all of it
+/// when nothing answered where.
+pub fn changed_share(spread: [f64], places: [ChoiceOption], lines: [u64]) -> f64 {
+    let total = 0.0
+    let on_lines = 0.0
+    for i in 0..spread.len() {
+        total += spread[i]
+        if i < places.len() && line_of(places[i].name) is .Some(line) && lines.any(|changed| changed == line) {
+            on_lines += spread[i]
+        }
+    }
+    if total > 0.0 { on_lines / total } else { 1.0 }
+}
+
+priv fn mean(values: [f64]) -> f64 {
+    let sum = 0.0
+    for value in values { sum += value }
+    sum / values.len().to_f64()
+}
+
+/// A verdict with no probability: skipped or refused.
+priv fn unjudged(rule: RuleId, path: str, status: Status) -> Verdict {
+    Verdict { rule, path: path.clone(), status }
+}
+
+/// The verdict of the worst of `windows`, or none if there are none.
+priv fn Judging.worst(judging: Judging, windows: [Window]) -> Option<Verdict> {
+    if windows.is_empty() { return .None }
+    let worst = 0
+    for i in 1..windows.len() {
+        if windows[i].probability > windows[worst].probability { worst = i }
+    }
+    let window = windows[worst]
+    let rule = judging.run.rules[judging.rule]
+    let verdict = Verdict.classify(rule, judging.rule, judging.source.path, window.probability, judging.run.config.warn_at())
+    if rule.scope != .Directory {
+        verdict.line = if window.place is .Some(place) { line_of(place) } else { .None }
+        verdict.lines = .Some(window.lines)
+    } else if window.place is .Some(place) && judging.source.origin is .Directory { files } {
+        verdict.file = files.find(|file| judging.source.member_shown(file) == place)
+    }
+    .Some(verdict)
+}
+
+/// What the models said of one range.
+priv struct RangeAnswers {
+    priv values: Vec<f64> = []
+    priv excuses: Vec<f64> = []
+    /// The summed "where" probabilities, and the question they answer.
+    priv spread: Vec<f64> = []
+    priv where_asked: Option<QuestionId> = .None
+}
+
+/// Adds every model's answer to the question at `at`.
+priv fn RangeAnswers.add(mut range: RangeAnswers, judging: Judging, id: QuestionId, at: u64, answers: [Answers]) {
+    let question = judging.questions[id]
+    for model in answers {
+        let said = model.get(at) ?? continue
+        match question.kind {
+            .Excuse => if !question.is_choice() { range.excuses.push(said[0]) },
+            .Where => if question.is_choice() {
+                if range.spread.len() != said.len() { range.spread = Vec.filled(said.len(), 0.0) }
+                for i in 0..said.len() { range.spread[i] += said[i] }
+                range.where_asked = .Some(id)
+            },
+            .Verdict => {
+                let rule = judging.run.rules[judging.rule]
+                range.values.push(if question.is_choice() { said[0] } else { rule.violation_probability(said[0]) })
+            },
+        }
+    }
+}
+
+/// The range's window, or none when no model answered its verdict.
+priv fn RangeAnswers.window(range: RangeAnswers, judging: Judging, first: QuestionId) -> Option<Window> {
+    if range.values.is_empty() { return .None }
+    let asked = judging.questions[first]
+    let probability = mean(range.values)
+    let no_places: Vec<ChoiceOption> = []
+    let places: [ChoiceOption] = if range.where_asked is .Some(id) && judging.questions[id].form is .Choice { options } {
+        options
+    } else {
+        no_places
+    }
+    // On purpose: a change check fails only for what the change did. A
+    // violation the model places on a line it didn't touch doesn't count,
+    // even with a new one beside it.
+    if asked.changed is .Some(changed) { probability *= changed_share(range.spread, places, changed) }
+    let place: Option<str> = if agreed(range.spread) is .Some(best) { .Some(places[best].name.clone()) } else { .None }
+    .Some(Window { lines: asked.lines, probability, place })
+}
+
+/// A rule's verdict from its questions, `ids`, the first of them at `base`
+/// among the job's. A window no model answered leaves it refused unless
+/// another breaks the rule. A window whose judgehint excuses it, by the
+/// same average and threshold, is reported as excused instead, unless
+/// another window breaks the rule.
+priv fn Judging.verdict(judging: Judging, ids: [QuestionId], base: u64, answers: [Answers]) -> Verdict {
+    let open: Vec<Window> = []
+    let excused: Vec<Window> = []
+    let refused: Option<Lines> = .None
+    // The rule's questions come a range at a time, the verdict first.
+    let i = 0
+    while i < ids.len() {
+        let start = i
+        let lines = judging.questions[ids[start]].lines
+        let range = RangeAnswers {}
+        while i < ids.len() && judging.questions[ids[i]].lines == lines {
+            range.add(judging, ids[i], base + i, answers)
+            i += 1
+        }
+        let window = range.window(judging, ids[start]) ?? {
+            if refused is .None { refused = .Some(lines) }
+            continue
+        }
+        let threshold = judging.run.rules[judging.rule].threshold
+        if !range.excuses.is_empty() && mean(range.excuses) >= threshold { excused.push(window) } else { open.push(window) }
+    }
+    judging.rule_verdict(open, excused, refused)
+}
+
+/// How a verdict came out, when there is one.
+priv fn status_of(verdict: Option<Verdict>) -> Option<Status> {
+    if verdict is .Some(found) { .Some(found.status) } else { .None }
+}
+
+/// The rule's verdict from its windows.
+priv fn Judging.rule_verdict(judging: Judging, open: [Window], excused: [Window], refused: Option<Lines>) -> Verdict {
+    let refusal = unjudged(judging.rule, judging.source.path, .Refused)
+    let found = judging.worst(open)
+    let status = status_of(found)
+    if status == .Some(.Violation) { return found ?? refusal }
+    if refused is .Some(lines) {
+        if judging.run.rules[judging.rule].scope != .Directory { refusal.lines = .Some(lines) }
+        return refusal
+    }
+    if status == .Some(.Uncertain) { return found ?? refusal }
+    let hidden = judging.worst(excused)
+    if status_of(hidden) is .Some(worst) && worst != .Pass {
+        let verdict = hidden ?? refusal
+        verdict.status = .Excused
+        return verdict
+    }
+    found ?? hidden ?? refusal
+}
+
+/// A verdict for each rule asked about a source, from each model's answers
+/// to the set's questions.
+pub fn verdicts_for(
+    run: Run, questions: std.arena.Arena<QuestionId, Question>, set: QuestionSet, answers: [Answers], source: Source, expected: Option<Expected>,
+) -> Vec<Verdict> {
+    let verdicts = Vec.with_capacity<Verdict>(set.by_rule.len())
+    let start = 0
+    for asked in set.by_rule {
+        let judging = Judging { run, questions, source, rule: asked.rule }
+        let verdict = judging.verdict(set.questions[start..start + asked.count], start, answers)
+        verdict.expected = expected
+        verdicts.push(verdict)
+        start += asked.count
+    }
+    verdicts
+}
+
+/// A skipped verdict for each of `rules`: the source couldn't be sent.
+pub fn skipped_verdicts(rules: [RuleId], path: str, expected: Option<Expected>) -> Vec<Verdict> {
+    let verdicts = Vec.with_capacity<Verdict>(rules.len())
+    for rule in rules {
+        let verdict = unjudged(rule, path, .Skipped)
+        verdict.expected = expected
+        verdicts.push(verdict)
+    }
+    verdicts
+}

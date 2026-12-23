@@ -30,6 +30,10 @@ pub enum ConfigError {
     BadCount { key: str }
     BadAuth { text: str }
     BadPrice
+    /// The config file can't be read.
+    Unread { bad: ProjectError }
+    Git { bad: GitError }
+    NoFile { file: str }
 }
 
 /// What the user is told.
@@ -43,6 +47,9 @@ pub fn ConfigError.message(error: ConfigError) -> str {
         .BadCount { key } => "models: $key must be at least 1",
         .BadAuth { text } => "auth is bearer, basic, none, or header:<name>, not $text",
         .BadPrice => "models: price_per_million must be a number, 0 or more",
+        .Unread { bad } => bad.message(),
+        .Git { bad } => bad.message(),
+        .NoFile { file } => "No config file at $file",
     }
 }
 
@@ -467,4 +474,25 @@ pub fn Config.warn_at(config: Config) -> f64 {
 /// The models, as the user names them.
 pub fn Config.label(config: Config) -> str {
     std.text.join([m.label() for m in config.models], " + ")
+}
+
+/// The project's config. `model`, from --model, replaces the file's models.
+/// With a commit, the file is read from it, unless it's named by an
+/// absolute path. A config named with --config can be anywhere; the
+/// project's own is read like a file to send.
+pub fn Config.load(project: Project, path: Option<str>, model: Option<str>, commit: Option<Commit>) -> Config
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc }
+    fails { ConfigError }
+{
+    let file = path.clone() ?? CONFIG_FILE
+    let text: Option<str> = if commit is .Some(trusted) && !file.starts_with("/") {
+        let read = trusted.read(file) catch { bad => fail .Git { bad } }
+        if read is .Some(bytes) { .Some(std.text.from_utf8_lossy(bytes)) } else { .None }
+    } else if path is .Some(named) {
+        .Some(read_named_config(named) catch { bad => fail .Unread { bad } })
+    } else {
+        project.read_config(CONFIG_FILE) catch { bad => fail .Unread { bad } }
+    }
+    if text is .None && path is .Some(_) { fail .NoFile { file } }
+    Config.parse(text, file, model)?
 }

@@ -50,3 +50,51 @@ fn commit_all(root: str) needs { std.sys.Process } {
     test_git(root, ["add", "-A"])
     test_git(root, ["commit", "-qm", "start"])
 }
+
+/// A config with one model, at an address where nothing answers, for tests
+/// that plan requests without sending them. `limits` are more lines of the
+/// model's entry.
+fn test_config(limits: str) -> Config needs { std.sys.Env } fails { ConfigError } {
+    let entry = "models:\n  - api_base: http://127.0.0.1:1\n    model: m\n    auth: none\n"
+    Config.parse(.Some("$entry$limits"), ".judgelint.yml", .None)?
+}
+
+/// The config's models, ready to ask.
+fn test_models(config: Config) -> std.arena.Arena<ModelId, Model> needs { std.sys.Env } fails { AskError } {
+    let models: std.arena.Arena<ModelId, Model> = std.arena.Arena.new()
+    for endpoint in config.models {
+        let client = Client.new(endpoint.clone())?
+        let label = client.cache_label()?
+        models.alloc(Model { client, label })
+    }
+    models
+}
+
+/// A file for a test's project.
+struct TestFile {
+    path: str
+    text: str
+}
+
+/// Plans `files`, written to a new project, against `rules`, with one
+/// model limited by `limits` and no cache.
+fn test_plan(limits: str, move rules: Vec<Rule>, files: [TestFile]) -> Plan
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc, std.tasks.Tasks }
+    fails { std.sys.IoError, ConfigError, AskError, CacheError, ProjectError, PlanFailure }
+{
+    let dir = std.test.TempDir.with_prefix("judgelint")?
+    defer std.test.TempDir.close_quiet(move dir)
+    for file in files { write_in(dir.path(), file.path, file.text)? }
+    let config = test_config(limits)?
+    let table: std.arena.Arena<RuleId, Rule> = std.arena.Arena.from_vec(rules)
+    let models = test_models(config)?
+    let cache = Cache.open(.None)?
+    defer Cache.close(move cache)
+    let project = Project.open(Git.in_dir(dir.path()), .WorkingTree)?
+    defer Project.close(move project)
+    let run = Run.new(project, config, table, models, cache)
+    let paths: Vec<str> = [file.path.clone() for file in files]
+    let plan = Plan {}
+    if plan.absorb(plan_files(run, Candidates { paths, changes: .None, listed: false }, 2)) is .Some(failure) { fail failure }
+    plan
+}

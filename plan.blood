@@ -1,0 +1,803 @@
+/// Plans a run before anything is sent, so it can be priced and refused.
+/// Each file is read once: its state is written and hashed, its questions
+/// are found, the cache is asked for their answers, and what's left is
+/// packed into requests. A file the cache answers in full has its verdicts
+/// at once.
+///
+/// Each job carries the whole numbered file as state and one question per
+/// rule and window, so a file's verdicts never depend on which other files
+/// ran alongside it. Every model is asked every question.
+namespace judgelint
+
+/// A choice takes at most this many options.
+priv const MAX_OPTIONS: u64 = 255
+
+/// A model's place in the list of models.
+@derive(Copy, Eq, std.arena.Ordinal)
+pub struct ModelId {
+    index: u32
+}
+
+/// A place in the list of question sets.
+@derive(Copy, Eq, std.arena.Ordinal)
+pub struct SetId {
+    index: u32
+}
+
+/// A job's place in the plan.
+@derive(Copy, Eq, std.arena.Ordinal)
+pub struct JobId {
+    index: u32
+}
+
+/// A model to ask, and the name its answers are cached under. Each model's
+/// answers are cached on their own, so adding a model asks only the new one.
+pub struct Model {
+    client: Client
+    label: str
+}
+
+/// What a run judges with. Every task reads it and none changes it.
+pub struct Run {
+    project: view Project
+    config: view Config
+    rules: view std.arena.Arena<RuleId, Rule>
+    models: view std.arena.Arena<ModelId, Model>
+    cache: view Cache
+    /// For each rule, the first rule that reads the same context files and
+    /// prose. Rules that read different ones can't share a request.
+    groups: std.arena.Arena<RuleId, RuleId>
+    /// A model is asked with the Decisions protocol, which sends a
+    /// structured state as text.
+    decisions: bool
+}
+
+/// Why a run couldn't be planned.
+pub enum PlanError {
+    Project { bad: ProjectError }
+    Pattern { bad: BadPattern }
+    Context { rule: str, bad: ProjectError }
+    /// Rules with examples of one kind only; each entry is what to add.
+    Examples { missing: Vec<str> }
+}
+
+/// What the user is told.
+pub fn PlanError.message(error: PlanError) -> str {
+    match error {
+        .Project { bad } => bad.message(),
+        .Pattern { bad } => bad.message(),
+        .Context { rule, bad } => "Context of $rule: ${bad.message()}",
+        .Examples { missing } => "Examples need both kinds: add ${std.text.join(missing, ", ")}",
+    }
+}
+
+/// What a source is asked and hasn't been answered yet, kept so it can be
+/// read again when its requests are sent.
+pub struct Ask {
+    source: Source
+    /// The rule whose context files and prose the state carries.
+    group: RuleId
+    set: SetId
+    state_digest: [u8; 32]
+    expected: Option<Expected>
+}
+
+/// One source's work: settled, with a verdict for each rule that asked, or
+/// waiting on requests.
+pub enum Job {
+    Settled { verdicts: Vec<Verdict> }
+    Waiting { ask: Ask }
+}
+
+/// Questions sent together to one model, and their estimated input tokens.
+@derive(Copy)
+pub struct Request {
+    job: JobId
+    model: ModelId
+    /// Where the places of its questions start in the plan's `asked`, and
+    /// how many there are.
+    first: u64
+    count: u64
+    tokens: u64
+}
+
+/// Something to tell the user about a file, by its place among the files given.
+pub struct Note {
+    at: u64
+    text: str
+}
+
+/// What planning some sources gives, in the order they were given.
+pub struct Planned {
+    jobs: Vec<Job> = []
+    requests: Vec<Request> = []
+    /// For each request, its questions' places in the job's set.
+    asked: Vec<u32> = []
+    notes: Vec<Note> = []
+    /// How many files had jobs.
+    files: u64 = 0
+}
+
+/// The spec prose and context files a group of rules adds to every state,
+/// ready to put around a source's text.
+priv struct Context {
+    /// The state's JSON up to the source's text.
+    priv head: Vec<u8>
+    /// The context files, there to read and never judged, and the JSON's end.
+    priv tail: Vec<u8>
+    priv has_prose: bool
+}
+
+/// The rules that share each rule's context, as the first of them.
+priv fn context_groups(rules: std.arena.Arena<RuleId, Rule>) -> std.arena.Arena<RuleId, RuleId> {
+    let groups: std.arena.Arena<RuleId, RuleId> = std.arena.Arena.with_capacity(rules.len())
+    for id in rules.ids() {
+        let same = id
+        for earlier in rules.ids() {
+            if earlier == id { break }
+            if rules[earlier].context == rules[id].context && rules[earlier].prose == rules[id].prose {
+                same = groups[earlier]
+                break
+            }
+        }
+        groups.alloc(same)
+    }
+    groups
+}
+
+/// A run over `rules` with `models`.
+pub fn Run.new(
+    project: view Project, config: view Config, rules: view std.arena.Arena<RuleId, Rule>,
+    models: view std.arena.Arena<ModelId, Model>, cache: view Cache,
+) -> Run {
+    let decisions = config.models.any(|endpoint| endpoint.protocol == .Decisions)
+    Run { project, config, rules, models, cache, groups: context_groups(rules), decisions }
+}
+
+/// Reads the context a group of rules shares. Context is sent like the
+/// code, so it follows the same rules.
+priv fn Context.read(run: Run, group: RuleId) -> Context
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc }
+    fails { PlanError }
+{
+    let rule = run.rules[group]
+    let head = std.bytes.Bytes.new()
+    if rule.prose is .Some(prose) {
+        head.push_str("{\"team_rules\":")
+        std.json.push_str(mut head, prose)
+        head.push_str(",\"file\":")
+    }
+    head.push_byte('"')
+    let tail = std.bytes.Bytes.new()
+    let text = std.bytes.Bytes.new()
+    let files = run.project.expand(rule.context) catch { bad => fail .Pattern { bad } }
+    for i in 0..files.len() {
+        tail.push_str(if i == 0 { "\\nContext, for reference only (not under review):\\n\\n" } else { "\\n" })
+        run.project.read_text_into(files[i], mut text) catch { bad => fail .Context { rule: rule.id.clone(), bad } }
+        tail.push_str("Path: ")
+        push_json_text(mut tail, files[i])
+        tail.push_str("\\n\\n")
+        push_json_text(mut tail, text)
+    }
+    tail.push_str(if rule.prose is .Some(_) { "\"}" } else { "\"" })
+    Context { head: head.into_vec(), tail: tail.into_vec(), has_prose: rule.prose is .Some(_) }
+}
+
+/// Whether a change touched a range. With no change, every range is.
+priv fn is_touched(lines: Option<view Changed>, range: Lines) -> bool {
+    match lines {
+        .Some(.All) => true,
+        .Some(.Lines { lines: changed }) => changed.any(|line| line.to_u64() >= range.first && line.to_u64() <= range.last),
+        .Some(.Deleted) => false,
+        .None => false,
+    }
+}
+
+/// The lines a change touched in a window rule's range, or none for all of them.
+priv fn changed_lines(rule: Rule, lines: Option<view Changed>, range: Lines) -> Option<Vec<u64>> {
+    if rule.scope != .Window { return .None }
+    let changed: Vec<u64> = if lines is .Some(.Lines { lines: touched }) {
+        [line.to_u64() for line in touched if line.to_u64() >= range.first && line.to_u64() <= range.last]
+    } else {
+        return .None
+    }
+    changed.sort_unstable()
+    changed.dedup()
+    if changed.len() == range.last - range.first + 1 { .None } else { .Some(changed) }
+}
+
+/// What a planner works on: one source, counted, and the lines to ask about.
+priv struct Subject {
+    priv source: view Source
+    priv scan: view Scan
+    priv lines: Option<view Changed>
+}
+
+/// What decides a rule's questions about a source: its ranges, changed
+/// lines and judgehints. Sources that match share their questions.
+priv fn Subject.shape(subject: Subject, rule: Rule, id: RuleId, ranges: [Lines]) -> str {
+    let shape = "${id.index}:"
+    for range in ranges {
+        let changed = changed_lines(rule, subject.lines, range) ?? []
+        let hinted = subject.scan.hinted(range, false)
+        shape.push("${range.first}-${range.last}:$changed:$hinted;")
+    }
+    shape
+}
+
+/// The questions a rule asks of a source's ranges.
+priv fn Subject.questions(subject: Subject, rule: Rule, ranges: [Lines]) -> Vec<Question> {
+    let directory = rule.scope == .Directory
+    let files = if subject.source.origin is .Directory { files } { files.len() } else { 0 }
+    let asked: Vec<Question> = []
+    for range in ranges {
+        asked.push(Question.new(rule, range, .Verdict, .None, changed_lines(rule, subject.lines, range)))
+        // Where a bullet is broken is asked over the range's lines or the
+        // directory's files, but not for a rule written as a question, or
+        // with nothing or more than a choice can hold to pick from.
+        let options = if directory { files } else if subject.scan.line_count == 0 { 0 } else { range.last - range.first + 1 }
+        if rule.is_convention() && options >= 1 && options <= MAX_OPTIONS {
+            let places: Option<Vec<str>> = if directory { .Some(subject.source.places()) } else { .None }
+            asked.push(Question.new(rule, range, .Where, move places, .None))
+        }
+        if subject.scan.hinted(range, directory) { asked.push(Question.new(rule, range, .Excuse, .None, .None)) }
+    }
+    asked
+}
+
+/// One task's planning: its scratch, the contexts it has read, and the
+/// questions it has made. Each task has its own, so no lock is on the path
+/// every file takes; the sets are few.
+pub struct Planner {
+    /// The file being read.
+    priv text: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// The state's JSON.
+    priv state: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv values: Vec<f64> = []
+    /// Each model's cached answers to the job being packed.
+    priv answers: Vec<Answers> = []
+    /// The rules that govern the file being planned.
+    priv governing: Vec<RuleId> = []
+    priv contexts: std.arena.Arena<RuleId, Option<Context>> = std.arena.Arena.new()
+    questions: std.arena.Arena<QuestionId, Question> = std.arena.Arena.new()
+    sets: std.arena.Arena<SetId, QuestionSet> = std.arena.Arena.new()
+    /// One rule's questions about a shape of file.
+    priv asked: std.Map<str, Vec<QuestionId>> = std.Map.new()
+    /// The set of several rules' questions about a shape of file.
+    priv together: std.Map<str, SetId> = std.Map.new()
+    out: Planned = Planned {}
+}
+
+/// Reads a group's context the first time a source needs it.
+priv fn Planner.need_context(mut planner: Planner, run: Run, group: RuleId)
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc }
+    fails { PlanError }
+{
+    planner.contexts.ensure_for(group, .None)
+    if planner.contexts[group] is .None { planner.contexts.set_at(group, .Some(Context.read(run, group)?)) }
+}
+
+/// Starts the state of a source in `group`, up to its text.
+priv fn Planner.open_state(mut planner: Planner, group: RuleId) {
+    planner.state.clear()
+    if planner.contexts[group] is .Some(context) { planner.state.push_bytes(context.head) }
+}
+
+/// Ends the state, and returns its SHA-256 and its JSON length in each protocol.
+priv fn Planner.close_state(mut planner: Planner, run: Run, group: RuleId) -> ([u8; 32], [u64; 2]) {
+    let has_prose = false
+    if planner.contexts[group] is .Some(context) {
+        planner.state.push_bytes(context.tail)
+        has_prose = context.has_prose
+    }
+    let len = planner.state.len()
+    // Decisions sends a structured state as its JSON text.
+    let as_text = if run.decisions && has_prose {
+        2 + len + std.bytes.count_byte(planner.state, '"') + std.bytes.count_byte(planner.state, '\\')
+    } else {
+        len
+    }
+    (std.crypto.sha256(planner.state), [len, as_text])
+}
+
+/// The set of the questions `ruled` rules ask of a subject, each rule's
+/// made once for a shape and shared by the sources that match.
+priv fn Planner.set_for(mut planner: Planner, run: Run, subject: Subject, ruled: [RuleId], ranges: [Vec<Lines>]) -> SetId {
+    let shared = !ruled.any(|id| run.rules[id].scope == .Directory)
+    let shapes: Vec<str> = [subject.shape(run.rules[ruled[i]], ruled[i], ranges[i]) for i in 0..ruled.len()]
+    let key = std.text.join(shapes, "|")
+    if shared && planner.together.get_cloned_str(key) is .Some(set) { return set }
+    let set = QuestionSet { by_rule: Vec.with_capacity(ruled.len()), questions: [] }
+    for i in 0..ruled.len() {
+        let known: Option<Vec<QuestionId>> = if shared { planner.asked.get_cloned_str(shapes[i]) } else { .None }
+        let ids: Vec<QuestionId> = known ?? {
+            let made: Vec<QuestionId> = []
+            for question in move subject.questions(run.rules[ruled[i]], ranges[i]) { made.push(planner.questions.alloc(question)) }
+            if shared { planner.asked.insert(shapes[i].clone(), made.clone()) }
+            made
+        }
+        set.by_rule.push(RuleQuestions { rule: ruled[i], count: ids.len() })
+        for id in ids { set.questions.push(id) }
+    }
+    let id = planner.sets.alloc(set)
+    if shared { planner.together.insert(key, id) }
+    id
+}
+
+/// What packing a job's questions came to.
+priv enum Packed {
+    /// The cache answered every question.
+    Answered
+    /// Requests were added.
+    Asked
+    /// The state and widest question are over a model's limit.
+    TooLarge
+}
+
+/// A model's cached answers to a job's questions, and the places of the
+/// questions it has none for, added to `pending`.
+priv fn cached_answers(
+    run: Run, model: Model, questions: std.arena.Arena<QuestionId, Question>, set: QuestionSet, state: Option<str>,
+    mut answers: Answers, mut values: Vec<f64>, mut pending: Vec<u32>,
+) {
+    answers.clear()
+    for i in 0..set.questions.len() {
+        let question = questions[set.questions[i]]
+        let hit = state is .Some(digest)
+            && run.cache.get_into(Cache.key(question.digest, digest, model.label), mut values)
+            && question.is_answered_by(values)
+        if hit {
+            answers.push(.Some(values))
+        } else {
+            answers.push(.None)
+            pending.push(i.to_u32())
+        }
+    }
+}
+
+/// Packs the questions at `out.asked[from..]`, which a model's cache
+/// couldn't answer, into as few requests as fit its limits. False when the
+/// state and the widest question are over the model's limit.
+priv fn pack_pending(
+    model: ModelId, endpoint: Endpoint, base: u64, questions: std.arena.Arena<QuestionId, Question>, set: QuestionSet,
+    from: u64, mut out: Planned,
+) -> bool {
+    let slot = endpoint.protocol.slot()
+    let widest = 0
+    for at in from..out.asked.len() {
+        widest = std.num.max(widest, questions[set.questions[out.asked[at].to_u64()]].tokens[slot])
+    }
+    if base + widest >= endpoint.max_state_tokens { return false }
+    let job = JobId { index: out.jobs.len().to_u32() }
+    let request = Request { job, model, first: from, count: 0, tokens: base }
+    for at in from..out.asked.len() {
+        let size = questions[set.questions[out.asked[at].to_u64()]].tokens[slot]
+        if request.count > 0 && (request.tokens + size > endpoint.max_request_tokens || request.count >= endpoint.batch_size) {
+            out.requests.push(request)
+            request = Request { job, model, first: at, count: 0, tokens: base }
+        }
+        request.count += 1
+        request.tokens += size
+    }
+    out.requests.push(request)
+    true
+}
+
+/// Looks a job's questions up in the cache, for each model, and packs the
+/// rest into requests.
+priv fn Planner.pack(mut planner: Planner, run: Run, set: SetId, digest: [u8; 32], state_len: [u64; 2]) -> Packed {
+    let requests = planner.out.requests.len()
+    let asked = planner.out.asked.len()
+    // An empty cache has no answers, so there's nothing to look up.
+    let state: Option<str> = if run.cache.is_empty() { .None } else { .Some(std.enc.hex_32(digest)) }
+    while planner.answers.len() < run.models.len() { planner.answers.push(Answers.with_len(0)) }
+    for id in run.models.ids() {
+        let model = run.models[id]
+        let from = planner.out.asked.len()
+        cached_answers(
+            run, model, planner.questions, planner.sets[set], state,
+            mut planner.answers[id.index.to_u64()], mut planner.values, mut planner.out.asked,
+        )
+        if planner.out.asked.len() == from { continue }
+        let base = model.client.tokens(state_len[model.client.endpoint.protocol.slot()])
+        if !pack_pending(id, model.client.endpoint, base, planner.questions, planner.sets[set], from, mut planner.out) {
+            planner.out.requests.truncate(requests)
+            planner.out.asked.truncate(asked)
+            return .TooLarge
+        }
+    }
+    if planner.out.requests.len() == requests { .Answered } else { .Asked }
+}
+
+/// Plans a source whose state has been written: finds its questions, asks
+/// the cache, and adds its job.
+priv fn Planner.plan_state(
+    mut planner: Planner, run: Run, move source: Source, group: RuleId, members: [RuleId], scan: Scan,
+    lines: Option<view Changed>, expected: Option<Expected>, unjudgeable: bool,
+) {
+    let (state_digest, state_len) = planner.close_state(run, group)
+    let ruled: Vec<RuleId> = []
+    let ranges: Vec<Vec<Lines>> = []
+    for id in members {
+        let touched: Vec<Lines> = [range for range in run.rules[id].ranges(scan.line_count, WINDOW_LINES) if is_touched(lines, range)]
+        if touched.is_empty() { continue }
+        ruled.push(id)
+        ranges.push(touched)
+    }
+    // A state past every model's limit is skipped before its questions
+    // are made: a file of short lines could make a great many.
+    let too_large = run.config.models.all(|endpoint| state_len[0] / 3 >= endpoint.max_state_tokens)
+    if too_large || unjudgeable {
+        planner.out.jobs.push(.Settled { verdicts: skipped_verdicts(ruled, source.path, expected) })
+        return
+    }
+    let set = planner.set_for(run, Subject { source, scan, lines }, ruled, ranges)
+    let job: Job = match planner.pack(run, set, state_digest, state_len) {
+        .TooLarge => .Settled { verdicts: skipped_verdicts(ruled, source.path, expected) },
+        .Asked => .Waiting { ask: Ask { source, group, set, state_digest, expected } },
+        .Answered => {
+            let answers = planner.answers[..run.models.len()]
+            .Settled { verdicts: verdicts_for(run, planner.questions, planner.sets[set], answers, source, expected) }
+        },
+    }
+    planner.out.jobs.push(job)
+}
+
+/// The rules of the first group among `rules[from..]` not yet planned,
+/// moved to `members`; `rules` keeps the rest in order.
+priv fn take_group(run: Run, mut rules: Vec<RuleId>, mut members: Vec<RuleId>) -> RuleId {
+    let group = run.groups[rules[0]]
+    members.clear()
+    for id in rules {
+        if run.groups[id] == group { members.push(id) }
+    }
+    rules.retain(|id| run.groups[id] != group)
+    group
+}
+
+/// Plans a file from its text, in the planner's buffer: one job per set
+/// of context files the rules that govern it read. `lines` limits it to
+/// the windows a change touched; a window rule is asked about the changed
+/// lines alone, with the rest of the file as context.
+priv fn Planner.plan_text(mut planner: Planner, run: Run, path: str, lines: Option<view Changed>)
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc }
+    fails { PlanError }
+{
+    let left = std.mem.take(mut planner.governing)
+    let members: Vec<RuleId> = []
+    while !left.is_empty() {
+        let group = take_group(run, mut left, mut members)
+        planner.need_context(run, group)?
+        planner.open_state(group)
+        let scan = Scan {}
+        push_file(mut planner.state, path, planner.text, mut scan)
+        let source = Source { path: path.clone(), shown_as: .None, origin: .File }
+        planner.plan_state(run, move source, group, members, scan, lines, .None, false)
+    }
+    planner.governing = left
+}
+
+/// Adds the jobs of a file that can't be sent, which are reported as
+/// skipped: every rule that governs it has a verdict.
+priv fn Planner.skip_file(mut planner: Planner, run: Run, path: str)
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc }
+    fails { PlanError }
+{
+    let left = std.mem.take(mut planner.governing)
+    let members: Vec<RuleId> = []
+    while !left.is_empty() {
+        let group = take_group(run, mut left, mut members)
+        planner.need_context(run, group)?
+        planner.out.jobs.push(.Settled { verdicts: skipped_verdicts(members, path, .None) })
+    }
+    planner.governing = left
+}
+
+/// Whether a rule about files governs `path` and it isn't ignored. The
+/// rules that do are kept for planning it.
+priv fn Planner.governs(mut planner: Planner, run: Run, path: str) -> bool {
+    planner.governing.clear()
+    if run.config.ignore.is_match(path) { return false }
+    for id in run.rules.ids() {
+        if run.rules[id].scope != .Directory && run.rules[id].applies_to(path) { planner.governing.push(id) }
+    }
+    !planner.governing.is_empty()
+}
+
+/// How many files a task takes at a time.
+priv const CHUNK: u64 = 128
+
+/// The files to plan, and how they were chosen.
+pub struct Candidates {
+    paths: view Vec<str>
+    /// What changed, when a change is being checked.
+    changes: Option<view Changes>
+    /// Whether the paths come from the project's list of files, not from
+    /// the command line or a change. A listed path may no longer lead to a
+    /// file, and is passed over when it doesn't.
+    listed: bool
+}
+
+/// Where planning stopped, and why.
+pub struct PlanFailure {
+    at: u64
+    error: PlanError
+}
+
+/// The jobs of a run of files a task took, and where the run starts.
+priv struct Chunk {
+    priv first: u64
+    priv planned: Planned
+    /// Where the task's question sets start in the plan's.
+    priv sets_from: u32 = 0
+}
+
+/// One task's share of the planning.
+pub struct Share {
+    priv questions: std.arena.Arena<QuestionId, Question>
+    priv sets: std.arena.Arena<SetId, QuestionSet>
+    priv chunks: Vec<Chunk>
+    priv failed: Option<PlanFailure>
+}
+
+/// A run, planned: every job, in the order its source was given, and the
+/// requests that would be sent.
+pub struct Plan {
+    questions: std.arena.Arena<QuestionId, Question> = std.arena.Arena.new()
+    sets: std.arena.Arena<SetId, QuestionSet> = std.arena.Arena.new()
+    jobs: std.arena.Arena<JobId, Job> = std.arena.Arena.new()
+    requests: Vec<Request> = []
+    asked: Vec<u32> = []
+    notes: Vec<Note> = []
+    files: u64 = 0
+}
+
+/// Adds a note about the file at `at`.
+priv fn Planner.note(mut planner: Planner, at: u64, text: str) {
+    planner.out.notes.push(Note { at, text: text.clone() })
+}
+
+/// Plans the file at `at`, read by name from `dir` when its directory is
+/// open. A file no rule governs, that's ignored, or that's binary is left
+/// out, and so is one judgelint won't send, with a note. A file too large
+/// to send is skipped. Checking a change, any changed file that can't be
+/// sent is skipped, which fails the run, except one in a format that's
+/// never code, like an image.
+priv fn Planner.plan_file(mut planner: Planner, run: Run, files: Candidates, at: u64, dir: Option<view std.os.DirFd>)
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc }
+    fails { PlanError }
+{
+    let path = files.paths[at]
+    let read = if dir is .Some(open) {
+        try run.project.read_from_into(open, path, mut planner.text)
+    } else {
+        try run.project.read_into(path, mut planner.text)
+    }
+    let gone = files.listed && !(read is .Ok(.Text)) && !run.project.is_file(path)
+    if gone { return }
+    let contents = match read {
+        .Ok(contents) => contents,
+        .Err(bad) => fail .Project { bad },
+    }
+    let whole = Changed.All
+    let reason = match contents {
+        .Text => {
+            planner.plan_text(run, path, if files.changes is .Some(changes) { changes.get(path) } else { .Some(whole) })?
+            planner.out.files += 1
+            return
+        },
+        .Unsendable { reason } => reason,
+    }
+    let left_out = match reason {
+        .TooLarge => false,
+        .Binary => files.changes is .None || is_binary_format(path),
+        .Ignored => files.changes is .None,
+        .Excluded { why } => {
+            if files.changes is .None { planner.note(at, "judgelint: left out ${clean(why)}") }
+            files.changes is .None
+        },
+    }
+    if left_out { return }
+    if !(reason is .TooLarge) { planner.note(at, "judgelint: skipped ${clean(reason.why(path))}") }
+    planner.skip_file(run, path)?
+    planner.out.files += 1
+}
+
+/// Plans the files at `from..to`, the first of which a rule governs.
+priv fn Planner.plan_each(mut planner: Planner, run: Run, files: Candidates, from: u64, to: u64, dir: Option<view std.os.DirFd>)
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc }
+    fails { PlanFailure }
+{
+    for at in from..to {
+        if at > from && !planner.governs(run, files.paths[at]) { continue }
+        planner.plan_file(run, files, at, dir) catch { error => fail PlanFailure { at, error } }
+    }
+}
+
+/// Plans the files at `from..to`, which are in one directory. It's opened
+/// once, without following a link, and each file is opened by name in it.
+/// A directory that can't be opened so leaves each file to be opened by
+/// its whole path, which says what's wrong with it.
+priv fn Planner.plan_directory_run(mut planner: Planner, run: Run, files: Candidates, from: u64, to: u64)
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc }
+    fails { PlanFailure }
+{
+    let first = from
+    while first < to && !planner.governs(run, files.paths[first]) { first += 1 }
+    if first == to { return }
+    let path = files.paths[first]
+    if !is_plain(path) { return planner.plan_each(run, files, first, to, .None)? }
+    let opened = try run.project.open_dir(path[..name_start(path)])
+    match move opened {
+        .Ok(dir) => {
+            defer std.os.DirFd.close_quiet(move dir)
+            planner.plan_each(run, files, first, to, .Some(dir))?
+        },
+        .Err(_) => planner.plan_each(run, files, first, to, .None)?,
+    }
+}
+
+/// Plans the files at `from..to`, a directory's worth at a time.
+priv fn Planner.plan_chunk(mut planner: Planner, run: Run, files: Candidates, from: u64, to: u64)
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc }
+    fails { PlanFailure }
+{
+    let at = from
+    while at < to {
+        let dir = files.paths[at][..name_start(files.paths[at])]
+        let end = at + 1
+        while end < to && files.paths[end][..name_start(files.paths[end])] == dir { end += 1 }
+        planner.plan_directory_run(run, files, at, end)?
+        at = end
+    }
+}
+
+/// What the planner has made, as a share that starts at `first`.
+pub fn Planner.into_share(move planner: Planner, first: u64) -> Share {
+    let Planner { questions, sets, out, .. } = move planner
+    Share { questions, sets, chunks: [Chunk { first, planned: out }], failed: .None }
+}
+
+/// Takes files a chunk at a time until none are left, or a task has failed.
+priv fn plan_share(run: Run, files: Candidates, next: std.sync.Atomic<u64>, stopped: std.sync.Atomic<u64>) -> Share
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc }
+{
+    let planner = Planner {}
+    let chunks: Vec<Chunk> = []
+    let failed: Option<PlanFailure> = .None
+    while failed is .None && stopped.load(.Relaxed) == 0 {
+        let from = next.fetch_add(CHUNK, .Relaxed)
+        if from >= files.paths.len() { break }
+        let done = try planner.plan_chunk(run, files, from, std.num.min(from + CHUNK, files.paths.len()))
+        chunks.push(Chunk { first: from, planned: std.mem.replace(mut planner.out, Planned {}) })
+        if done is .Err(failure) {
+            stopped.store(1, .Relaxed)
+            failed = .Some(failure)
+        }
+    }
+    let Planner { questions, sets, .. } = move planner
+    Share { questions, sets, chunks, failed }
+}
+
+/// Plans every file, on `tasks` tasks. Every file before the first that
+/// fails is planned, so the first failure is the same whatever the timing.
+pub fn plan_files(run: Run, files: Candidates, tasks: u64) -> Vec<Share>
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.os.Libc }
+{
+    let next = std.sync.Atomic.new<u64>(0)
+    let stopped = std.sync.Atomic.new<u64>(0)
+    std.tasks.run_workers<Share>(tasks) { _ => plan_share(run, files, next, stopped) }
+}
+
+/// Adds a chunk's jobs and requests after those the plan has.
+priv fn Plan.append(mut plan: Plan, move chunk: Chunk) {
+    let Chunk { planned, sets_from, .. } = move chunk
+    let jobs_from = plan.jobs.len().to_u32()
+    let asked_from = plan.asked.len()
+    for job in move planned.jobs {
+        match move job {
+            .Settled { verdicts } => plan.jobs.alloc(.Settled { verdicts }),
+            .Waiting { ask } => {
+                ask.set.index += sets_from
+                plan.jobs.alloc(.Waiting { ask })
+            },
+        }
+    }
+    for request in planned.requests {
+        let job = JobId { index: request.job.index + jobs_from }
+        plan.requests.push(Request { job, model: request.model, first: request.first + asked_from, count: request.count, tokens: request.tokens })
+    }
+    for place in planned.asked { plan.asked.push(place) }
+    for note in move planned.notes { plan.notes.push(note) }
+    plan.files += planned.files
+}
+
+/// Adds what tasks planned, in the order the sources were given. Returns
+/// the first failure, if a task had one.
+pub fn Plan.absorb(mut plan: Plan, move shares: Vec<Share>) -> Option<PlanFailure> {
+    let chunks: Vec<Chunk> = []
+    let failed: Option<PlanFailure> = .None
+    for share in move shares {
+        let questions_from = plan.questions.len().to_u32()
+        let sets_from = plan.sets.len().to_u32()
+        for question in move share.questions.values() { plan.questions.alloc(question) }
+        for set in move share.sets.values() {
+            for i in 0..set.questions.len() { set.questions[i].index += questions_from }
+            plan.sets.alloc(set)
+        }
+        for chunk in move share.chunks {
+            chunk.sets_from = sets_from
+            chunks.push(chunk)
+        }
+        if share.failed is .Some(failure) && failure.at < (if failed is .Some(first) { first.at } else { std.u64.MAX }) {
+            failed = .Some(failure)
+        }
+    }
+    chunks.sort_by_key(|chunk| chunk.first)
+    for chunk in move chunks { plan.append(move chunk) }
+    failed
+}
+
+/// Plans the directories directory rules govern; with a change, those it
+/// touched, by changing, adding or deleting a file in them, or a link that
+/// is the directory.
+pub fn Planner.plan_directories(mut planner: Planner, run: Run, directories: [str], changes: Option<view Changes>)
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc }
+    fails { PlanError }
+{
+    let changed: Option<Vec<str>> = if changes is .Some(known) { .Some(known.paths()) } else { .None }
+    let whole = Changed.All
+    let members: Vec<RuleId> = []
+    for dir in directories {
+        if changed is .Some(paths) && !paths.any(|path| path == dir || path.starts_with("$dir/")) { continue }
+        let left: Vec<RuleId> = [id for id in run.rules.ids() if run.rules[id].scope == .Directory && run.rules[id].applies_to(dir)]
+        while !left.is_empty() {
+            let group = take_group(run, mut left, mut members)
+            planner.need_context(run, group)?
+            planner.open_state(group)
+            let source = Source { path: dir.clone(), shown_as: .None, origin: .File }
+            let scan = Scan {}
+            let files = push_directory(run.project, source, changed is .Some(_), mut planner.state, mut scan, mut planner.text) catch {
+                bad => fail .Project { bad },
+            }
+            let unjudgeable = files is .None
+            source.origin = .Directory { files: files ?? [] }
+            planner.plan_state(run, move source, group, members, scan, .Some(whole), .None, unjudgeable)
+        }
+    }
+}
+
+/// How many requests the plan would send.
+pub fn Plan.request_count(plan: Plan) -> u64 {
+    plan.requests.len()
+}
+
+/// The input tokens the plan's requests are estimated to take.
+pub fn Plan.estimated_tokens(plan: Plan) -> u64 {
+    let tokens = 0
+    for request in plan.requests { tokens += request.tokens }
+    tokens
+}
+
+/// What the plan's requests are estimated to cost, or none when a model
+/// they'd go to has no price.
+pub fn Plan.estimated_cost(plan: Plan, run: Run) -> Option<f64> {
+    let cost = 0.0
+    for request in plan.requests {
+        let price = run.models[request.model].client.endpoint.price_per_million?
+        cost += request.tokens.to_f64() * price / 1000000.0
+    }
+    .Some(cost)
+}
+
+/// Every verdict, in the order the sources were given. A job still waiting
+/// has none.
+pub fn Plan.into_verdicts(move plan: Plan) -> Vec<Verdict> {
+    let verdicts: Vec<Verdict> = []
+    for job in move plan.jobs.values() {
+        if job is .Settled { verdicts: settled } {
+            for verdict in settled { verdicts.push(verdict.clone()) }
+        }
+    }
+    verdicts
+}

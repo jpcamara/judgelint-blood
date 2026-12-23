@@ -112,6 +112,8 @@ pub enum RuleError {
     NeedsBullets { path: str }
     NoRules
     Collision { first: str, second: str }
+    /// A rule file or spec that can't be read.
+    Unread { bad: ProjectError }
 }
 
 /// What the user is told.
@@ -126,6 +128,7 @@ pub fn RuleError.message(error: RuleError) -> str {
         .NeedsBullets { path } => "$path: a rule needs a question, or bullets to turn into rules",
         .NoRules => "No rules: write your conventions as bullets in CONVENTIONS.md, or run `judgelint init`",
         .Collision { first, second } => "Rule ids collide: $first, $second",
+        .Unread { bad } => bad.message(),
     }
 }
 
@@ -314,6 +317,19 @@ pub fn Rule.is_error(rule: Rule) -> bool {
 /// Whether the rule governs `path`.
 pub fn Rule.applies_to(rule: Rule, path: str) -> bool {
     rule.paths.is_match(path) && !rule.excludes.is_match(path)
+}
+
+/// The directories a directory rule governs.
+pub fn Rule.directories(rule: Rule, project: Project) -> Vec<str> needs { std.sys.Fs, std.os.Libc } fails { BadPattern } {
+    let found: Vec<str> = []
+    for pattern in rule.paths.to_raw() {
+        for dir in move project.directories(pattern)? {
+            if rule.applies_to(dir) { found.push(dir) }
+        }
+    }
+    found.sort_unstable()
+    found.dedup()
+    found
 }
 
 /// Whether the rule is a spec's bullet.

@@ -1,0 +1,156 @@
+/// Tests for planning a run and for turning answers into verdicts.
+namespace judgelint
+
+/// The statuses of a settled job's verdicts.
+fn statuses(job: Job) -> Vec<Status> {
+    if job is .Settled { verdicts } { [verdict.status for verdict in verdicts] } else { [] }
+}
+
+/// The question set a waiting job asks.
+fn set_of(job: Job) -> Option<SetId> {
+    if job is .Waiting { ask } { .Some(ask.set) } else { .None }
+}
+
+test "files with the same shape share their questions" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc, std.tasks.PoolTasks } {
+        let files = [TestFile { path: "app/a.rb", text: "x\n" }, TestFile { path: "app/b.rb", text: "y\n" }]
+        let plan = test_plan("", [test_rule("smell", "")?], files)?
+        let jobs = plan.jobs.values_view()
+        assert jobs.len() == 2 && plan.files == 2 && plan.request_count() == 2
+        assert set_of(jobs[0]) is .Some(_) && set_of(jobs[0]) == set_of(jobs[1])
+        assert plan.sets.len() == 1 && plan.questions.len() == 1
+    }
+}
+
+test "a file over the token budget is skipped before anything is sent" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc, std.tasks.PoolTasks } {
+        let files = [TestFile { path: "app/a.rb", text: "x".repeat(400) }]
+        let plan = test_plan("    max_state_tokens: 100\n", [test_rule("smell", "")?], files)?
+        assert plan.request_count() == 0
+        assert statuses(plan.jobs.values_view()[0]) == [Status.Skipped]
+    }
+}
+
+test "packs questions by count and tokens" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc, std.tasks.PoolTasks } {
+        let files = [TestFile { path: "app/a.rb", text: "x\n".repeat(200) }]
+        let plan = test_plan("    batch_size: 4\n", [test_rule("a", "")?, test_rule("b", "")?], files)?
+        assert [request.count for request in plan.requests] == [4, 4, 2]
+        assert [request.first for request in plan.requests] == [0, 4, 8]
+        assert plan.asked == [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+        let tokens = 0
+        for request in plan.requests { tokens += request.tokens }
+        assert plan.estimated_tokens() == tokens && tokens > 0
+
+        let tight = test_plan("    max_request_tokens: 120\n", [test_rule("a", "")?, test_rule("b", "")?], files)?
+        assert tight.request_count() > 3
+    }
+}
+
+test "a state past every model's limit is skipped before its questions are made" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc, std.tasks.PoolTasks } {
+        let files = [TestFile { path: "app/a.rb", text: "\n".repeat(10000) }]
+        let plan = test_plan("    max_state_tokens: 100\n", [test_rule("smell", "")?], files)?
+        assert statuses(plan.jobs.values_view()[0]) == [Status.Skipped]
+        assert plan.questions.is_empty()
+    }
+}
+
+test "an empty file is asked about by a rule about the whole file" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc, std.tasks.PoolTasks } {
+        let files = [TestFile { path: "app/a.rb", text: "" }]
+        let plan = test_plan("", [test_rule("exports", "scope: file")?, test_rule("smell", "")?], files)?
+        let set = set_of(plan.jobs.values_view()[0]) ?? SetId { index: 9 }
+        // A window rule has no lines to ask about.
+        assert [asked.rule.index for asked in plan.sets[set].by_rule] == [0]
+    }
+}
+
+test "files that can't be sent are left out, noted or skipped" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc, std.tasks.PoolTasks } {
+        let files = [
+            TestFile { path: "app/a.rb", text: "x\n" },
+            TestFile { path: "app/blob.rb", text: "x\0y" },
+            TestFile { path: "lib/other.rb", text: "x\n" },
+        ]
+        let plan = test_plan("", [test_rule("smell", "")?], files)?
+        assert plan.jobs.len() == 1 && plan.files == 1 && plan.notes.is_empty()
+    }
+}
+
+test "a finding names a place only when the models agree on one" {
+    assert agreed([0.45, 0.55, 0.0]) == .Some(1)
+    // No line has half.
+    assert agreed([0.4, 0.35, 0.25]) is .None
+    assert agreed([]) is .None
+}
+
+test "a change counts only the share of where on its lines" {
+    let places = [ChoiceOption { name: "L41", about: .None }, ChoiceOption { name: "L45", about: .None }, ChoiceOption { name: "L46", about: .None }]
+    assert changed_share([0.75, 0.25, 0.0], places, [45]) == 0.25
+    assert changed_share([0.5, 0.25, 0.25], places, [45, 46]) == 0.5
+    // Nothing answered where.
+    assert changed_share([], [], [45]) == 1.0
+}
+
+/// One model's yes or no to each of two windows.
+fn two_answers(first: Option<f64>, second: Option<f64>) -> Vec<Answers> {
+    let answers = Answers.with_len(0)
+    for said in [first, second] {
+        if said is .Some(yes) { answers.push(.Some([yes])) } else { answers.push(.None) }
+    }
+    [answers]
+}
+
+test "a window no model answered leaves the rule refused unless another breaks it" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.with_prefix("judgelint")?
+        defer std.test.TempDir.close_quiet(move dir)
+        write_in(dir.path(), "app/a.rb", "x\n".repeat(80))?
+        let config = test_config("")?
+        let rules: std.arena.Arena<RuleId, Rule> = std.arena.Arena.from_vec([test_rule("smell", "")?])
+        let models = test_models(config)?
+        let cache = Cache.open(.None)?
+        defer Cache.close(move cache)
+        let project = Project.open(Git.in_dir(dir.path()), .WorkingTree)?
+        defer Project.close(move project)
+        let run = Run.new(project, config, rules, models, cache)
+        let plan = Plan {}
+        let paths: Vec<str> = ["app/a.rb"]
+        assert plan.absorb(plan_files(run, Candidates { paths, changes: .None, listed: false }, 1)) is .None
+        let set = plan.sets[set_of(plan.jobs.values_view()[0]) ?? SetId { index: 9 }]
+        let source = Source { path: "app/a.rb", shown_as: .None, origin: .File }
+
+        let refused = verdicts_for(run, plan.questions, set, two_answers(.Some(0.1), .None), source, .None)
+        assert refused[0].status == .Refused && refused[0].lines == .Some(Lines { first: 41, last: 80 })
+        let broken = verdicts_for(run, plan.questions, set, two_answers(.Some(0.9), .None), source, .None)
+        assert broken[0].status == .Violation && broken[0].lines == .Some(Lines { first: 1, last: 40 })
+        let passed = verdicts_for(run, plan.questions, set, two_answers(.Some(0.1), .Some(0.1)), source, .None)
+        assert passed[0].status == .Pass
+    }
+}
+
+test "a change to a link that is a directory touches it" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.with_prefix("judgelint")?
+        defer std.test.TempDir.close_quiet(move dir)
+        write_in(dir.path(), "app/pay/a.rb", "x\n")?
+        let config = test_config("")?
+        let rule = test_rule("one-thing", "scope: directory\npaths: [\"app/*\"]")?
+        let rules: std.arena.Arena<RuleId, Rule> = std.arena.Arena.from_vec([rule])
+        let models = test_models(config)?
+        let cache = Cache.open(.None)?
+        defer Cache.close(move cache)
+        let project = Project.open(Git.in_dir(dir.path()), .WorkingTree)?
+        defer Project.close(move project)
+        let run = Run.new(project, config, rules, models, cache)
+        // The link itself, a file in it, and a file beside it.
+        for (changed, planned) in [("app/pay", 1u64), ("app/pay/a.rb", 1), ("app/payments.rb", 0)] {
+            let changes = Changes {}
+            changes.add_names("A\0$changed\0")
+            let planner = Planner {}
+            planner.plan_directories(run, ["app/pay"], .Some(changes))?
+            assert planner.out.jobs.len() == planned
+        }
+    }
+}

@@ -391,3 +391,30 @@ pub fn parse_spec(path: str, content: str, default_threshold: f64, rule_file: bo
     if !always && data.paths.is_none() { return [] }
     spec_rules(move data, path, content, body, default_threshold, rule_file)?
 }
+
+/// Every rule: the rule files in .judgelint/rules, then the specs.
+pub fn discover(project: Project, default_threshold: f64, ignore: Patterns) -> std.arena.Arena<RuleId, Rule>
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc }
+    fails { RuleError }
+{
+    let spec_files = Patterns.new(SPEC_PATTERNS.to_vec()) catch { bad => fail .Pattern { bad } }
+    let rule_paths = project.expand(["$RULES_DIR/*.md"]) catch { bad => fail .Pattern { bad } }
+    let spec_paths = project.files(spec_files) catch { bad => fail .Pattern { bad } }
+    let found: Vec<Rule> = []
+    for path in rule_paths {
+        let text = project.read_text(path) catch { bad => fail .Unread { bad } }
+        for rule in move parse_spec(path, text, default_threshold, true)? { found.push(rule) }
+    }
+    for path in spec_paths {
+        if path.starts_with("$RULES_DIR/") || ignore.is_match(path) || !project.is_file(path) { continue }
+        let text = project.read_text(path) catch { bad => fail .Unread { bad } }
+        for rule in move parse_spec(path, text, default_threshold, false)? { found.push(rule) }
+    }
+    if found.is_empty() { fail .NoRules }
+    let seen: std.Map<str, str> = std.Map.new()
+    for rule in found {
+        if seen.get_cloned_str(rule.question_key) is .Some(first) { fail .Collision { first, second: rule.id.clone() } }
+        seen.insert(rule.question_key.clone(), rule.id.clone())
+    }
+    std.arena.Arena.from_vec(found)
+}
