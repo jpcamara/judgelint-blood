@@ -296,12 +296,12 @@ priv fn Plain.to_f64(plain: Plain) -> Option<f64> {
 /// What the scalar at `node` is: text when it's quoted, and otherwise what
 /// its words read as.
 priv fn Fields.plain(fields: Fields, node: yaml.NodeId) -> Plain {
-    if fields.is_contained(node) { Plain.parse(fields.doc.as_str(node) ?? "") } else { .Text }
+    if fields.is_unquoted(node) { Plain.parse(fields.doc.as_str(node) ?? "") } else { .Text }
 }
 
 /// Whether `node` is a scalar written without quotes, which YAML reads as a
 /// number, a boolean or null when it looks like one.
-pub fn Fields.is_contained(fields: Fields, node: yaml.NodeId) -> bool {
+pub fn Fields.is_unquoted(fields: Fields, node: yaml.NodeId) -> bool {
     fields.doc.kind(node) == .Scalar && fields.doc.scalar_style(node) == .Plain
 }
 

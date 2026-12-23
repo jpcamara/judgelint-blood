@@ -168,7 +168,7 @@ priv fn scope_of(fields: Fields) -> Option<Scope> fails { BadYaml } {
 /// The failing answer. YAML may read yes and no as booleans.
 priv fn fail_when_of(fields: Fields) -> Option<FailWhen> {
     let node = fields.value(fields.root, "fail_when")?
-    if fields.is_contained(node) && fields.doc.as_bool(node) is .Some(flag) { return .Some(if flag { .Yes } else { .No }) }
+    if fields.is_unquoted(node) && fields.doc.as_bool(node) is .Some(flag) { return .Some(if flag { .Yes } else { .No }) }
     let word = if fields.doc.kind(node) == .Scalar { fields.doc.as_str(node) ?? "" } else { "" }
     if word == "yes" || word == "no" { return .Some(if word == "yes" { .Yes } else { .No }) }
     let found = std.bytes.Bytes.new()

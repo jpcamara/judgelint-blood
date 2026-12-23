@@ -95,6 +95,7 @@ pub fn utf8_paths(move out: Vec<u8>) -> str fails { Changes.Error } {
         if (try std.bytes.validate_utf8(out[at..end])) is .Err(_) { fail .PathNotUtf8 { shown: escape_ascii(out[at..end]) } }
         at = end + 1
     }
+    // Every path is UTF-8, so nothing is stood in for.
     std.text.from_utf8_lossy(out)
 }
 
