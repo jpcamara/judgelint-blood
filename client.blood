@@ -68,7 +68,8 @@ pub fn Client.new(move endpoint: Endpoint) -> Client fails { AskError } {
     if !base.contains("$${") { refuse_plain_http(base, base)? }
     let protocol = endpoint.protocol
     let empty = std.bytes.Bytes.new()
-    protocol.push_payload(mut empty, endpoint.model, "\"\"", [], [], endpoint.provider_options)
+    let none: std.arena.Arena<QuestionId, Question> = std.arena.Arena.new()
+    protocol.push_payload(mut empty, endpoint.model, "\"\"", none, [], endpoint.provider_options)
     let has_state = !endpoint.provider_options.any({ option => option.name == protocol.state_key() })
     let base_len = if has_state { empty.len() - 2 } else { empty.len() }
     Client { endpoint, base_len, has_state }
@@ -189,6 +190,43 @@ pub fn Client.target(client: Client) -> Target needs { std.sys.Env } fails { Ask
 /// A request carrying `body` to the target.
 pub fn Target.with_body(target: Target, move body: Vec<u8>) -> http.ClientRequest {
     target.request.clone().with_bytes_body(move body)
+}
+
+/// Whether a request that got no response might get one if sent again.
+/// One that couldn't connect won't, nor one answered at too great a length.
+pub fn is_worth_retrying(failure: http.ClientError) -> bool {
+    match failure {
+        .Request { kind, .. } => !(kind is .Connect { .. }),
+        .Response { kind, .. } => !(kind is .BodyTooLarge { .. }),
+    }
+}
+
+/// What went wrong with a request that got no response, without its URL,
+/// which can hold what the environment filled in.
+pub fn failure_text(failure: http.ClientError) -> str {
+    match failure {
+        .Request { kind, .. } => match kind {
+            .InvalidUrl { detail } => "the URL is invalid ($detail)",
+            .InvalidHeader { .. } => "a header is invalid",
+            .Insecure => "plain http isn't allowed",
+            .Downgrade { .. } => "it redirected from https to http",
+            .BadRedirect { detail } => "it redirected badly ($detail)",
+            .TooManyRedirects { .. } => "it redirected too many times",
+            .Connect { detail } => "couldn't connect ($detail)",
+            .Dns { detail, .. } => "couldn't find the host ($detail)",
+            .Tls { detail, .. } => "TLS failed ($detail)",
+            .Timeout { .. } => "it timed out",
+            .Cancelled => "the request was cancelled",
+            .Transport { detail } => "the connection failed ($detail)",
+            .BodyRead { detail } => "the request couldn't be read ($detail)",
+        },
+        .Response { kind, .. } => match kind {
+            .Status => "it answered with an error",
+            .BodyTooLarge { max, .. } => "the response is over $max bytes",
+            .Decode { detail } => "the response couldn't be decoded ($detail)",
+            .Malformed { detail } => "the response is malformed ($detail)",
+        },
+    }
 }
 
 /// The start of a response that isn't what was expected.

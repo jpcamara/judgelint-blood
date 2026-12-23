@@ -19,6 +19,12 @@ priv const NOT_APPLICABLE: str = "The rule doesn't apply to this code."
 priv const EXCUSED: str = "A judgehint comment is about this rule, and gives a reason the code may break it."
 priv const NOT_EXCUSED: str = "No judgehint comment is about this rule. Any judgehint is about a different rule, or gives no reason."
 
+/// A place in the list of every question a run asks.
+@derive(Copy, Eq, std.arena.Ordinal)
+pub struct QuestionId {
+    index: u32
+}
+
 /// What a question is for.
 @derive(Copy, Eq)
 pub enum QuestionKind {

@@ -148,6 +148,11 @@ priv fn Cache.unsaved(move path: Option<str>) -> Cache {
     Cache { path, store: .None, bytes: [], slots: [], end: 0 }
 }
 
+/// A cache that keeps nothing, as under --no-cache.
+pub fn Cache.none() -> Cache {
+    Cache.unsaved(.None)
+}
+
 /// The cache kept at `path`. Without a path, under --no-cache, it keeps nothing.
 pub fn Cache.open(move path: Option<str>) -> Cache needs { std.sys.Fs } fails { CacheError } {
     let file = path.clone() ?? return Cache.unsaved(.None)

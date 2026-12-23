@@ -1,0 +1,423 @@
+/// Prints results as text, JSON, GitHub Actions annotations or SARIF. Data
+/// goes to stdout; anything else goes to stderr.
+namespace judgelint
+
+pub const VERSION: str = "0.2.4"
+
+/// How a report is written.
+@derive(Copy, Eq, cli.Value)
+pub enum Format {
+    Text
+    Json
+    Github
+    Sarif
+}
+
+/// Writes reports about `rules` in one format.
+pub struct Reporter {
+    format: Format
+    /// Colors the text format; the others are never colored.
+    paint: Paint
+    rules: view std.arena.Arena<RuleId, Rule>
+}
+
+/// How many verdicts came out each way.
+priv struct Tally {
+    priv violation: u64 = 0
+    priv uncertain: u64 = 0
+    priv pass: u64 = 0
+    priv skipped: u64 = 0
+    priv refused: u64 = 0
+    priv excused: u64 = 0
+}
+
+priv fn Tally.of(verdicts: [Verdict]) -> Tally {
+    let tally = Tally {}
+    for verdict in verdicts {
+        match verdict.status {
+            .Violation => tally.violation += 1,
+            .Uncertain => tally.uncertain += 1,
+            .Pass => tally.pass += 1,
+            .Skipped => tally.skipped += 1,
+            .Refused => tally.refused += 1,
+            .Excused => tally.excused += 1,
+        }
+    }
+    tally
+}
+
+/// Appends `text` as a JSON string, with each `#` after another written as
+/// `\u0023`. CI systems read a command from `##` anywhere in a line, like
+/// `##[error]` or `##vso[`, and a file name can hold one; the escape reads
+/// back the same.
+pub fn push_json_string(mut out: std.bytes.Bytes, text: str) {
+    let from = out.len()
+    std.json.push_str(mut out, text)
+    if std.bytes.find(out, from, out.len(), "##") == out.len() { return }
+    let written = out.view_of()[from..].to_vec()
+    out.truncate(from)
+    let after_hash = false
+    for b in written {
+        if b == '#' && after_hash {
+            out.push_str("\\u0023")
+            after_hash = false
+        } else {
+            out.push_byte(b)
+            after_hash = b == '#'
+        }
+    }
+}
+
+/// Appends a number as JSON, as the Rust version's reports write one: the
+/// shortest digits that read back the same, with an exponent only below
+/// 0.00001 or from 1e16 up.
+pub fn push_json_number(mut out: std.bytes.Bytes, number: f64) {
+    let text = "$number"
+    if number >= 0.00001 && number < 0.0001 && (try text.find("e")) is .Ok(e) {
+        out.push_str("0.0000")
+        let digits: [u8] = text[..e]
+        for b in digits {
+            if b != '.' { out.push_byte(b) }
+        }
+        return
+    }
+    out.push_str(text)
+}
+
+/// Appends the run's requests, tokens and cost as a JSON object's members.
+priv fn push_usage(mut out: std.bytes.Bytes, usage: Usage) {
+    out.push_str("  \"usage\": {\n    \"requests\": ${usage.requests},\n    \"input_tokens\": ${usage.input_tokens},\n    \"cost_usd\": ")
+    if usage.cost_usd() is .Some(cost) { push_json_number(mut out, cost) } else { out.push_str("null") }
+    out.push_str("\n  },\n")
+}
+
+/// The parts of a finding that are the same for every verdict of a rule.
+priv struct RuleJson {
+    priv head: Vec<u8>
+    priv message: Vec<u8>
+}
+
+priv fn RuleJson.of(rule: Rule) -> RuleJson {
+    let head = std.bytes.Bytes.new()
+    head.push_str("      \"rule\": ")
+    push_json_string(mut head, rule.id)
+    head.push_str(",\n      \"severity\": \"${rule.severity.name()}\",\n      \"status\": \"")
+    let message = std.bytes.Bytes.new()
+    message.push_str(",\n      \"message\": ")
+    push_json_string(mut message, rule.message)
+    RuleJson { head: head.into_vec(), message: message.into_vec() }
+}
+
+/// Appends a verdict as a finding in a JSON report.
+priv fn push_finding(mut out: std.bytes.Bytes, verdict: Verdict, rule: RuleJson) {
+    out.push_str("    {\n      \"path\": ")
+    push_json_string(mut out, verdict.path)
+    if verdict.lines is .Some(lines) {
+        out.push_str(",\n      \"lines\": [\n        ${lines.first},\n        ${lines.last}\n      ],\n      \"line\": ")
+    } else {
+        out.push_str(",\n      \"lines\": null,\n      \"line\": ")
+    }
+    if verdict.line is .Some(line) { out.push_u64(line) } else { out.push_str("null") }
+    out.push_str(",\n      \"file\": ")
+    if verdict.file is .Some(file) { push_json_string(mut out, file) } else { out.push_str("null") }
+    out.push_str(",\n")
+    out.push_bytes(rule.head)
+    out.push_str(verdict.status.name())
+    out.push_str("\",\n      \"probability\": ")
+    if verdict.probability is .Some(p) { push_json_number(mut out, (p * 1000.0).round() / 1000.0) } else { out.push_str("null") }
+    out.push_bytes(rule.message)
+    if verdict.expected is .Some(expected) {
+        out.push_str(",\n      \"expected\": \"${expected.name()}\",\n      \"correct\": ${verdict.is_correct()}")
+    }
+    out.push_str("\n    }")
+}
+
+/// Writes the verdicts as the last member of a JSON report, one at a
+/// time: a run's can be many.
+priv fn Reporter.findings(reporter: Reporter, mut out: std.io.StdoutWriter, name: str, verdicts: [Verdict], mut text: std.bytes.Bytes)
+    needs { std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    let by_rule: std.arena.Arena<RuleId, RuleJson> = std.arena.Arena.with_capacity(reporter.rules.len())
+    for rule in reporter.rules.values_view() { by_rule.alloc(RuleJson.of(rule)) }
+    text.push_str(if verdicts.is_empty() { "  \"$name\": []\n}\n" } else { "  \"$name\": [\n" })
+    for i in 0..verdicts.len {
+        push_finding(mut text, verdicts[i], by_rule[verdicts[i].rule])
+        text.push_str(if i + 1 < verdicts.len { ",\n" } else { "\n  ]\n}\n" })
+        out.write_bytes(text)?
+        text.clear()
+    }
+    out.write_bytes(text)?
+}
+
+/// The line that breaks the rule, or the range asked about; for a
+/// directory, the file in it.
+priv fn place_of(verdict: Verdict) -> str {
+    if verdict.file is .Some(file) { return clean(file.strip_prefix("${verdict.path}/") ?? file.clone()) }
+    if verdict.line is .Some(line) { return "$line" }
+    if verdict.lines is .Some(lines) { "${lines.first}-${lines.last}" } else { "" }
+}
+
+priv fn probability_of(verdict: Verdict) -> str {
+    if verdict.probability is .Some(p) { std.text.fmt_f64_fixed_ties_even(p, 2) } else { "  - " }
+}
+
+/// `text` in a style, padded to `width` outside it, so columns line up
+/// colored or not.
+priv fn Reporter.cell(reporter: Reporter, text: str, width: u64, style: Style) -> str {
+    let count = std.text.char_count(text)
+    "${reporter.paint.call(text, style)}${" ".repeat(if width > count { width - count } else { 0 })}"
+}
+
+/// Errors are red, warnings and uncertain findings yellow, the rest dim.
+priv fn Reporter.tone(reporter: Reporter, verdict: Verdict) -> Style {
+    match verdict.status {
+        .Uncertain => .Yellow,
+        .Violation => if reporter.rules[verdict.rule].is_error() { .BoldRed } else { .Yellow },
+        .Pass => .Dim,
+        .Skipped => .Dim,
+        .Refused => .Dim,
+        .Excused => .Dim,
+    }
+}
+
+/// One finding's line in the text format.
+priv fn Reporter.line(reporter: Reporter, verdict: Verdict, width: u64, places: u64) -> str {
+    let rule = reporter.rules[verdict.rule]
+    let label = if verdict.status == .Violation { rule.severity.name() } else { verdict.status.name() }
+    let mark = match verdict.status {
+        .Violation => if reporter.paint.on { "\u{2717}" } else { "x" },
+        .Uncertain => "?",
+        .Pass => "-",
+        .Skipped => "-",
+        .Refused => "-",
+        .Excused => "-",
+    }
+    let tone = reporter.tone(verdict)
+    let status = reporter.cell("$mark $label", 12, tone)
+    let id = reporter.cell(clean(rule.id), width, .Dim)
+    let place = reporter.cell(place_of(verdict), places, .Cyan)
+    "  $status $id  $place ${reporter.paint.call(probability_of(verdict), tone)}  ${clean(rule.message)}\n"
+}
+
+/// The last line of the text format: how many files, and how they came out.
+priv fn Reporter.summary(reporter: Reporter, verdicts: [Verdict], file_count: u64) -> str {
+    let counts = Tally.of(verdicts)
+    let tone: Style = if counts.violation == 0 { .BoldGreen } else { .BoldRed }
+    let noun = if file_count == 1 { "file" } else { "files" }
+    let parts: Vec<str> = ["$file_count $noun", reporter.paint.call("${counts.violation} violations", tone)]
+    if counts.uncertain > 0 { parts.push(reporter.paint.call("${counts.uncertain} uncertain", .Yellow)) }
+    if counts.skipped > 0 { parts.push(reporter.paint.call("${counts.skipped} skipped", .Dim)) }
+    if counts.refused > 0 { parts.push(reporter.paint.call("${counts.refused} refused by the model", .Dim)) }
+    if counts.excused > 0 { parts.push(reporter.paint.call("${counts.excused} excused by judgehints", .Dim)) }
+    "${std.text.join(parts, ", ")}\n"
+}
+
+/// The verdicts that aren't passes, grouped by path in the order paths
+/// first appear.
+priv fn by_path(verdicts: [Verdict]) -> Vec<Vec<u64>> {
+    let groups: Vec<Vec<u64>> = []
+    let group_of: std.Map<str, u64> = std.Map.new()
+    for i in 0..verdicts.len {
+        if verdicts[i].status == .Pass { continue }
+        // Consecutive verdicts usually share a path.
+        let last = groups.len()
+        let found = if last > 0 && verdicts[groups[last - 1][0]].path == verdicts[i].path {
+            last - 1
+        } else {
+            group_of.get_cloned_str(verdicts[i].path) ?? last
+        }
+        if found == last {
+            group_of.insert(verdicts[i].path.clone(), last)
+            groups.push([])
+        }
+        groups[found].push(i)
+    }
+    groups
+}
+
+/// The text format: each file's findings under its path, then a summary.
+priv fn Reporter.text(reporter: Reporter, mut out: std.io.StdoutWriter, verdicts: [Verdict], file_count: u64)
+    needs { std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    let groups = by_path(verdicts)
+    let width = 0
+    let places = 7
+    for group in groups {
+        for i in group {
+            width = std.num.max(width, std.text.char_count(reporter.rules[verdicts[i].rule].id))
+            places = std.num.max(places, std.text.char_count(place_of(verdicts[i])))
+        }
+    }
+    for group in groups {
+        out.write_str("${reporter.paint.call(clean(verdicts[group[0]].path), .Bold)}\n")?
+        for i in group { out.write_str(reporter.line(verdicts[i], width, places))? }
+    }
+    if !groups.is_empty() { out.write_str("\n")? }
+    out.write_str(reporter.summary(verdicts, file_count))?
+}
+
+/// Escapes text for a GitHub Actions workflow command.
+priv fn escape_command(text: str, property: bool) -> str {
+    let escaped = text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+    if property { escaped.replace(":", "%3A").replace(",", "%2C") } else { escaped }
+}
+
+/// A GitHub Actions workflow command, which shows up on the pull
+/// request's lines, or nothing for a verdict that isn't a finding.
+priv fn Reporter.annotation(reporter: Reporter, verdict: Verdict) -> Option<str> {
+    let rule = reporter.rules[verdict.rule]
+    let level = match verdict.status {
+        .Violation => if rule.is_error() { "error" } else { "warning" },
+        .Uncertain => "notice",
+        .Pass => return .None,
+        .Skipped => return .None,
+        .Refused => return .None,
+        .Excused => return .None,
+    }
+    let properties: Vec<str> = ["file=${escape_command(verdict.file ?? verdict.path, true)}"]
+    if verdict.line is .Some(line) {
+        properties.push("line=$line")
+    } else if verdict.lines is .Some(lines) {
+        properties.push("line=${lines.first},endLine=${lines.last}")
+    }
+    properties.push("title=${escape_command("judgelint ${rule.id}", true)}")
+    let message = escape_command("${rule.message} (${probability_of(verdict)})", false)
+    .Some("::$level ${std.text.join(properties, ",")}::$message\n")
+}
+
+/// Appends the run's findings as SARIF results.
+priv fn Reporter.push_sarif_results(reporter: Reporter, mut out: std.bytes.Bytes, verdicts: [Verdict], shown: [u64]) {
+    for i in 0..shown.len {
+        let verdict = verdicts[shown[i]]
+        let rule = reporter.rules[verdict.rule]
+        let level = if verdict.status == .Uncertain { "note" } else if rule.is_error() { "error" } else { "warning" }
+        out.push_str("        {\n          \"ruleId\": ")
+        push_json_string(mut out, rule.id)
+        out.push_str(",\n          \"level\": \"$level\",\n          \"message\": {\n            \"text\": ")
+        push_json_string(mut out, "${rule.message} (${probability_of(verdict)})")
+        out.push_str("\n          },\n          \"locations\": [\n            {\n              \"physicalLocation\": {\n")
+        out.push_str("                \"artifactLocation\": {\n                  \"uri\": ")
+        push_json_string(mut out, verdict.file ?? verdict.path)
+        out.push_str("\n                },\n                \"region\": ")
+        if verdict.line is .Some(line) {
+            out.push_str("{\n                  \"startLine\": $line\n                }")
+        } else if verdict.lines is .Some(lines) {
+            out.push_str("{\n                  \"startLine\": ${lines.first},\n                  \"endLine\": ${lines.last}\n                }")
+        } else {
+            out.push_str("{}")
+        }
+        out.push_str("\n              }\n            }\n          ]\n        }")
+        out.push_str(if i + 1 < shown.len { ",\n" } else { "\n" })
+    }
+}
+
+/// The run's findings as SARIF, for code scanning.
+priv fn Reporter.sarif(reporter: Reporter, verdicts: [Verdict]) -> std.bytes.Bytes {
+    let shown: Vec<u64> = [i for i in 0..verdicts.len if verdicts[i].status == .Violation || verdicts[i].status == .Uncertain]
+    let rules: Vec<RuleId> = []
+    for i in shown {
+        if !rules.contains(verdicts[i].rule) { rules.push(verdicts[i].rule) }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\n  \"$$schema\": \"https://json.schemastore.org/sarif-2.1.0.json\",\n  \"version\": \"2.1.0\",\n  \"runs\": [\n    {\n")
+    out.push_str("      \"tool\": {\n        \"driver\": {\n          \"name\": \"judgelint\",\n          \"version\": \"$VERSION\",\n")
+    out.push_str("          \"informationUri\": \"https://github.com/jpcamara/judgelint\",\n          \"rules\": [")
+    for i in 0..rules.len() {
+        out.push_str(if i == 0 { "\n            {\n              \"id\": " } else { ",\n            {\n              \"id\": " })
+        push_json_string(mut out, reporter.rules[rules[i]].id)
+        out.push_str(",\n              \"shortDescription\": {\n                \"text\": ")
+        push_json_string(mut out, reporter.rules[rules[i]].message)
+        out.push_str("\n              }\n            }")
+    }
+    out.push_str(if rules.is_empty() { "]\n        }\n      },\n" } else { "\n          ]\n        }\n      },\n" })
+    out.push_str(if shown.is_empty() { "      \"results\": []\n" } else { "      \"results\": [\n" })
+    reporter.push_sarif_results(mut out, verdicts, shown)
+    out.push_str(if shown.is_empty() { "    }\n  ]\n}\n" } else { "      ]\n    }\n  ]\n}\n" })
+    out
+}
+
+/// Reports a check of `file_count` files and directories.
+pub fn Reporter.check(reporter: Reporter, mut out: std.io.StdoutWriter, verdicts: [Verdict], config: Config, file_count: u64, usage: Usage)
+    needs { std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    match reporter.format {
+        .Text => reporter.text(mut out, verdicts, file_count)?,
+        .Github => {
+            for verdict in verdicts {
+                if reporter.annotation(verdict) is .Some(command) { out.write_str(command)? }
+            }
+        },
+        .Sarif => out.write_bytes(reporter.sarif(verdicts))?,
+        .Json => {
+            let text = std.bytes.Bytes.new()
+            text.push_str("{\n  \"version\": \"$VERSION\",\n  \"models\": [")
+            for i in 0..config.models.len() {
+                text.push_str(if i == 0 { "\n    " } else { ",\n    " })
+                push_json_string(mut text, config.models[i].label())
+            }
+            text.push_str(if config.models.is_empty() { "],\n" } else { "\n  ],\n" })
+            let counts = Tally.of(verdicts)
+            text.push_str("  \"files\": $file_count,\n  \"summary\": {\n    \"violation\": ${counts.violation},\n    \"uncertain\": ${counts.uncertain},\n")
+            text.push_str("    \"pass\": ${counts.pass},\n    \"skipped\": ${counts.skipped},\n    \"refused\": ${counts.refused},\n")
+            text.push_str("    \"excused\": ${counts.excused}\n  },\n")
+            push_usage(mut text, usage)
+            reporter.findings(mut out, "results", verdicts, mut text)?
+        },
+    }
+}
+
+/// The examples of one rule after another, in the order rules first appear.
+priv fn by_rule(examples: [Verdict]) -> Vec<Vec<u64>> {
+    let groups: Vec<Vec<u64>> = []
+    for i in 0..examples.len {
+        let found = groups.find_index(|group| examples[group[0]].rule == examples[i].rule) ?? groups.len()
+        if found == groups.len() { groups.push([]) }
+        groups[found].push(i)
+    }
+    groups
+}
+
+/// The text report of `judgelint test`: each rule's examples and how they
+/// were judged, then how many were judged correctly.
+priv fn Reporter.fixtures_text(reporter: Reporter, mut out: std.io.StdoutWriter, examples: [Verdict], correct: u64)
+    needs { std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    for group in by_rule(examples) {
+        let right: u64 = 0
+        for i in group {
+            if examples[i].is_correct() { right += 1 }
+        }
+        let tally = reporter.paint.call("$right/${group.len()}", if right == group.len() { .Green } else { .Red })
+        out.write_str("${reporter.paint.call(clean(reporter.rules[examples[group[0]].rule].id), .Bold)}  $tally\n")?
+        for i in group {
+            let example = examples[i]
+            let mark = if example.is_correct() { reporter.cell("ok", 4, .Green) } else { reporter.paint.call("MISS", .BoldRed) }
+            let expected = reporter.cell(if example.expected is .Some(kind) { kind.name() } else { "" }, 4, .Dim)
+            let path = reporter.paint.call(clean(example.path), .Cyan)
+            out.write_str("  $mark $expected ${probability_of(example)}  $path\n")?
+        }
+    }
+    if !examples.is_empty() { out.write_str("\n")? }
+    let tone: Style = if correct == examples.len { .BoldGreen } else { .BoldRed }
+    out.write_str("${reporter.paint.call("$correct/${examples.len} examples judged correctly", tone)}\n")?
+}
+
+/// Reports how each rule's examples were judged.
+pub fn Reporter.fixtures(reporter: Reporter, mut out: std.io.StdoutWriter, examples: [Verdict], usage: Usage)
+    needs { std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    let correct: u64 = 0
+    for example in examples {
+        if example.is_correct() { correct += 1 }
+    }
+    if reporter.format != .Json { return reporter.fixtures_text(mut out, examples, correct)? }
+    let text = std.bytes.Bytes.new()
+    text.push_str("{\n  \"version\": \"$VERSION\",\n  \"correct\": $correct,\n  \"total\": ${examples.len},\n")
+    push_usage(mut text, usage)
+    reporter.findings(mut out, "examples", examples, mut text)?
+}

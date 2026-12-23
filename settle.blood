@@ -8,12 +8,6 @@ namespace judgelint
 /// "where" answer.
 priv const PLACE_AT: f64 = 0.5
 
-/// A place in the list of every question a run asks.
-@derive(Copy, Eq, std.arena.Ordinal)
-pub struct QuestionId {
-    index: u32
-}
-
 /// A rule, and how many of a set's questions are its own.
 @derive(Copy)
 pub struct RuleQuestions {

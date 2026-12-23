@@ -95,6 +95,7 @@ fn test_plan(limits: str, move rules: Vec<Rule>, files: [TestFile]) -> Plan
     let run = Run.new(project, config, table, models, cache)
     let paths: Vec<str> = [file.path.clone() for file in files]
     let plan = Plan {}
-    if plan.absorb(plan_files(run, Candidates { paths, changes: .None, listed: false }, 2)) is .Some(failure) { fail failure }
+    let none: Option<Changes> = .None
+    if plan.absorb(plan_files(run, Candidates { paths, changes: none, listed: false }, 2)) is .Some(failure) { fail failure }
     plan
 }

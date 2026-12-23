@@ -116,8 +116,9 @@ test "a window no model answered leaves the rule refused unless another breaks i
         defer Project.close(move project)
         let run = Run.new(project, config, rules, models, cache)
         let plan = Plan {}
+        let none: Option<Changes> = .None
         let paths: Vec<str> = ["app/a.rb"]
-        assert plan.absorb(plan_files(run, Candidates { paths, changes: .None, listed: false }, 1)) is .None
+        assert plan.absorb(plan_files(run, Candidates { paths, changes: none, listed: false }, 1)) is .None
         let set = plan.sets[set_of(plan.jobs.values_view()[0]) ?? SetId { index: 9 }]
         let source = Source { path: "app/a.rb", shown_as: .None, origin: .File }
 
@@ -146,10 +147,11 @@ test "a change to a link that is a directory touches it" {
         let run = Run.new(project, config, rules, models, cache)
         // The link itself, a file in it, and a file beside it.
         for (changed, planned) in [("app/pay", 1u64), ("app/pay/a.rb", 1), ("app/payments.rb", 0)] {
-            let changes = Changes {}
-            changes.add_names("A\0$changed\0")
+            let touched = Changes {}
+            touched.add_names("A\0$changed\0")
+            let changes: Option<Changes> = .Some(touched)
             let planner = Planner {}
-            planner.plan_directories(run, ["app/pay"], .Some(changes))?
+            planner.plan_directories(run, ["app/pay"], changes)?
             assert planner.out.jobs.len() == planned
         }
     }

@@ -160,6 +160,12 @@ pub fn Answers.clear(mut answers: Answers) {
     answers.values.clear()
 }
 
+/// Forgets every answer and makes room for `count` questions.
+pub fn Answers.reset(mut answers: Answers, count: u64) {
+    answers.clear()
+    for _ in 0..count { answers.spans.push(.None) }
+}
+
 /// Adds the next question, answered with `values`, or unanswered.
 pub fn Answers.push(mut answers: Answers, values: Option<[f64]>) {
     answers.spans.push(.None)
@@ -352,8 +358,9 @@ priv fn decision_for(answers: std.json.Cursor, question: Question, mut taken: u6
 
 /// Reads each question's answer from a response into `into`, in order, with
 /// none for a refusal. `data` is JSON known to be well formed.
-pub fn Protocol.read_answers(protocol: Protocol, data: [u8], questions: [Question], asked: [u32], mut into: Answers)
-    fails { BadAnswer } {
+pub fn Protocol.read_answers(
+    protocol: Protocol, data: [u8], questions: std.arena.Arena<QuestionId, Question>, asked: [QuestionId], mut into: Answers,
+) fails { BadAnswer } {
     into.clear()
     let root: Option<std.json.Cursor> = .Some(std.json.Cursor.new(data))
     let wanted: std.json.Kind = match protocol {
@@ -365,8 +372,8 @@ pub fn Protocol.read_answers(protocol: Protocol, data: [u8], questions: [Questio
     if kind != .Some(wanted) { fail .NoAnswers { shown: shown(root) } }
     let listed = answers ?? fail .NoAnswers { shown: shown(root) }
     let taken: u64 = 0
-    for index in asked {
-        let question = questions[index.to_u64()]
+    for id in asked {
+        let question = questions[id]
         let answer = match protocol {
             .SystemOne => member(answers, question.key),
             .Decisions => decision_for(listed, question, mut taken),
@@ -394,11 +401,12 @@ priv fn push_own_member(mut out: std.bytes.Bytes, name: str, options: [JsonMembe
     true
 }
 
-/// Appends the request body for `asked` of `questions` about a state, whose
+/// Appends the request body for the `asked` questions about a state, whose
 /// JSON is `state`. The endpoint's provider_options replace or add to what
 /// the body has.
 pub fn Protocol.push_payload(
-    protocol: Protocol, mut out: std.bytes.Bytes, model: Option<str>, state: [u8], questions: [Question], asked: [u32], options: [JsonMember],
+    protocol: Protocol, mut out: std.bytes.Bytes, model: Option<str>, state: [u8], questions: std.arena.Arena<QuestionId, Question>,
+    asked: [QuestionId], options: [JsonMember],
 ) {
     out.push_byte('{')
     match protocol {
@@ -406,9 +414,9 @@ pub fn Protocol.push_payload(
             if push_own_member(mut out, "state", options) { out.push_bytes(state) }
             if push_own_member(mut out, "questions", options) {
                 out.push_byte('{')
-                for index in asked {
-                    push_member_name(mut out, questions[index.to_u64()].key)
-                    push_system_one(mut out, questions[index.to_u64()])
+                for id in asked {
+                    push_member_name(mut out, questions[id].key)
+                    push_system_one(mut out, questions[id])
                 }
                 out.push_byte('}')
             }
@@ -422,9 +430,9 @@ pub fn Protocol.push_payload(
             if push_own_member(mut out, "input", options) { out.push_bytes(state) }
             if push_own_member(mut out, "questions", options) {
                 out.push_byte('[')
-                for index in asked {
+                for id in asked {
                     if !std.bytes.ends_with(out, "[") { out.push_byte(',') }
-                    push_decision(mut out, questions[index.to_u64()])
+                    push_decision(mut out, questions[id])
                 }
                 out.push_byte(']')
             }

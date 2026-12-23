@@ -8,16 +8,16 @@ priv fn asked_about(id: str, yaml: str, first: u64, last: u64) -> Question fails
 /// The body `protocol` sends for all of `questions`.
 priv fn body_of(protocol: Protocol, model: Option<str>, state: str, questions: [Question], options: [JsonMember]) -> str {
     let out = std.bytes.Bytes.new()
-    let asked: Vec<u32> = [i.to_u32() for i in 0..questions.len]
-    protocol.push_payload(mut out, model, state, questions, asked, options)
+    let table: std.arena.Arena<QuestionId, Question> = std.arena.Arena.from_vec(questions.to_vec())
+    protocol.push_payload(mut out, model, state, table, table.ids(), options)
     out.to_str() ?? ""
 }
 
 /// Each question's first probability, or none, as `protocol` reads `data`.
 priv fn read_yes(protocol: Protocol, data: str, questions: [Question]) -> Vec<Option<f64>> fails { BadAnswer } {
     let answers = Answers {}
-    let asked: Vec<u32> = [i.to_u32() for i in 0..questions.len]
-    protocol.read_answers(data, questions, asked, mut answers)?
+    let table: std.arena.Arena<QuestionId, Question> = std.arena.Arena.from_vec(questions.to_vec())
+    protocol.read_answers(data, table, table.ids(), mut answers)?
     let firsts: Vec<Option<f64>> = []
     for i in 0..answers.len() {
         firsts.push(if answers.get(i) is .Some(values) { .Some(values[0]) } else { .None })
@@ -121,10 +121,11 @@ test "a choice must add up to one" {
     // A left-out option has no chance.
     let data = "{\"answers\": {\"smell.1-40\": {\"type\": \"choice\", \"probabilities\": {\"breaks\": 0.25, \"follows\": 0.75}}}}"
     let answers = Answers {}
-    Protocol.SystemOne.read_answers(data, [smell.clone()], [0], mut answers)?
+    let table: std.arena.Arena<QuestionId, Question> = std.arena.Arena.from_vec([smell.clone()])
+    Protocol.SystemOne.read_answers(data, table, [QuestionId { index: 0 }], mut answers)?
     assert answers.get(0) == .Some([0.25, 0.75, 0.0])
     let listed = "{\"answers\": [{\"type\": \"choice\", \"probabilities\": [{\"value\": \"follows\", \"probability\": 1}]}]}"
-    Protocol.Decisions.read_answers(listed, [smell.clone()], [0], mut answers)?
+    Protocol.Decisions.read_answers(listed, table, [QuestionId { index: 0 }], mut answers)?
     assert answers.get(0) == .Some([0.0, 1.0, 0.0])
     let none = try read_yes(.SystemOne, "{\"answers\": {\"smell.1-40\": {\"type\": \"choice\"}}}", [smell.clone()])
     assert none is .Err(.NoChoice { .. })

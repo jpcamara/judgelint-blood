@@ -527,13 +527,13 @@ priv fn Planner.governs(mut planner: Planner, run: Run, path: str) -> bool {
 }
 
 /// How many files a task takes at a time.
-priv const CHUNK: u64 = 128
+pub const PLAN_CHUNK: u64 = 128
 
 /// The files to plan, and how they were chosen.
 pub struct Candidates {
     paths: view Vec<str>
     /// What changed, when a change is being checked.
-    changes: Option<view Changes>
+    changes: view Option<Changes>
     /// Whether the paths come from the project's list of files, not from
     /// the command line or a change. A listed path may no longer lead to a
     /// file, and is passed over when it doesn't.
@@ -674,7 +674,8 @@ priv fn Planner.plan_chunk(mut planner: Planner, run: Run, files: Candidates, fr
     }
 }
 
-/// What the planner has made, as a share that starts at `first`.
+/// What the planner has made, as a share that goes where the file at
+/// `first` would.
 pub fn Planner.into_share(move planner: Planner, first: u64) -> Share {
     let Planner { questions, sets, out, .. } = move planner
     Share { questions, sets, chunks: [Chunk { first, planned: out }], failed: .None }
@@ -688,9 +689,9 @@ priv fn plan_share(run: Run, files: Candidates, next: std.sync.Atomic<u64>, stop
     let chunks: Vec<Chunk> = []
     let failed: Option<PlanFailure> = .None
     while failed is .None && stopped.load(.Relaxed) == 0 {
-        let from = next.fetch_add(CHUNK, .Relaxed)
+        let from = next.fetch_add(PLAN_CHUNK, .Relaxed)
         if from >= files.paths.len() { break }
-        let done = try planner.plan_chunk(run, files, from, std.num.min(from + CHUNK, files.paths.len()))
+        let done = try planner.plan_chunk(run, files, from, std.num.min(from + PLAN_CHUNK, files.paths.len()))
         chunks.push(Chunk { first: from, planned: std.mem.replace(mut planner.out, Planned {}) })
         if done is .Err(failure) {
             stopped.store(1, .Relaxed)
@@ -763,7 +764,7 @@ pub fn Plan.absorb(mut plan: Plan, move shares: Vec<Share>) -> Option<PlanFailur
 /// Plans the directories directory rules govern; with a change, those it
 /// touched, by changing, adding or deleting a file in them, or a link that
 /// is the directory.
-pub fn Planner.plan_directories(mut planner: Planner, run: Run, directories: [str], changes: Option<view Changes>)
+pub fn Planner.plan_directories(mut planner: Planner, run: Run, directories: [str], changes: Option<Changes>)
     needs { std.sys.Fs, std.sys.Process, std.os.Libc }
     fails { PlanError }
 {
@@ -784,6 +785,108 @@ pub fn Planner.plan_directories(mut planner: Planner, run: Run, directories: [st
             planner.plan_state(run, move source, group, members, scan, .Some(whole), .None, unjudgeable)
         }
     }
+}
+
+/// An example to judge: a file or directory under a rule's examples, or
+/// a block in its spec.
+priv struct Example {
+    priv rule: RuleId
+    priv source: Source
+    priv expected: Expected
+}
+
+/// The files, or for a directory rule the directories, of one kind among a
+/// rule's examples.
+priv fn example_paths(project: Project, rule: Rule, expected: Expected) -> Vec<str>
+    needs { std.sys.Fs, std.os.Libc }
+    fails { BadPattern }
+{
+    let dir = "${rule.examples_dir}/${expected.name()}"
+    if rule.scope == .Directory { project.directories("$dir/*")? } else { project.expand(["$dir/**/*"])? }
+}
+
+/// Adds a rule's example files of one kind to `examples`, or what to
+/// add to `missing` when it has none of the kind.
+priv fn add_examples(rule: Rule, id: RuleId, expected: Expected, move paths: Vec<str>, mut examples: Vec<Example>, mut missing: Vec<str>) {
+    let dir = "${rule.examples_dir}/${expected.name()}"
+    let inline: [InlineExample] = if rule.scope == .Directory { [] } else { rule.inline_examples }
+    if paths.is_empty() && !inline.any(|example| example.expected == expected) {
+        let block = if expected == .Pass { "Good" } else { "Bad" }
+        missing.push(if inline.is_empty() { "$dir/" } else { "a $block block under ${rule.id}" })
+    }
+    for path in move paths {
+        // The model sees the path without the directory that gives its answer away.
+        let shown = path.strip_prefix("$dir/") ?? path.clone()
+        examples.push(Example { rule: id, source: Source { path, shown_as: .Some(shown), origin: .File }, expected })
+    }
+}
+
+/// Adds a rule's examples to `examples`, and what it lacks to `missing`.
+/// False when it has none at all.
+priv fn gather_examples(run: Run, id: RuleId, mut examples: Vec<Example>, mut missing: Vec<str>) -> bool
+    needs { std.sys.Fs, std.os.Libc }
+    fails { BadPattern }
+{
+    let rule = run.rules[id]
+    let pass = example_paths(run.project, rule, .Pass)?
+    let fail = example_paths(run.project, rule, .Fail)?
+    let inline: [InlineExample] = if rule.scope == .Directory { [] } else { rule.inline_examples }
+    if pass.is_empty() && fail.is_empty() && inline.is_empty() { return false }
+    add_examples(rule, id, .Pass, move pass, mut examples, mut missing)
+    add_examples(rule, id, .Fail, move fail, mut examples, mut missing)
+    for example in inline {
+        let source = Source {
+            path: "${rule.source}:${example.line}",
+            shown_as: .Some(example.name()),
+            origin: .Inline { text: example.code.clone() },
+        }
+        examples.push(Example { rule: id, source, expected: example.expected })
+    }
+    true
+}
+
+/// Writes an example's state, and returns its source as it was read.
+priv fn States.push_example(mut states: States, run: Run, move source: Source, directory: bool, mut scan: Scan) -> Source
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc }
+    fails { PlanError }
+{
+    if directory {
+        let files = states.push_directory(run, source, false, mut scan)?
+        source.origin = .Directory { files: files ?? [] }
+        return source
+    }
+    if source.origin is .Inline { text } {
+        push_file(mut states.json, source.shown(), text, mut scan)
+    } else {
+        run.project.read_text_into(source.path, mut states.text) catch { bad => fail .Project { bad } }
+        push_file(mut states.json, source.shown(), states.text, mut scan)
+    }
+    source
+}
+
+/// Plans every rule's examples, each judged by its own rule, and returns
+/// the rules that have none.
+pub fn Planner.plan_examples(mut planner: Planner, run: Run) -> Vec<RuleId>
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc }
+    fails { PlanError }
+{
+    let examples: Vec<Example> = []
+    let missing: Vec<str> = []
+    let untested: Vec<RuleId> = []
+    for id in run.rules.ids() {
+        let tested = gather_examples(run, id, mut examples, mut missing) catch { bad => fail .Pattern { bad } }
+        if !tested { untested.push(id) }
+    }
+    if !missing.is_empty() { fail .Examples { missing } }
+    let whole = Changed.All
+    for example in move examples {
+        let Example { rule, source, expected } = move example
+        planner.states.open(run, run.groups[rule])?
+        let scan = Scan {}
+        let source = planner.states.push_example(run, move source, run.rules[rule].scope == .Directory, mut scan)?
+        planner.plan_state(run, move source, run.groups[rule], [rule], scan, .Some(whole), .Some(expected), false)
+    }
+    untested
 }
 
 /// How many requests the plan would send.
@@ -813,7 +916,7 @@ pub fn Plan.estimated_cost(plan: Plan, run: Run) -> Option<f64> {
 /// has none.
 pub fn Plan.into_verdicts(move plan: Plan) -> Vec<Verdict> {
     let verdicts: Vec<Verdict> = []
-    for job in move plan.jobs.values() {
+    for job in plan.jobs.values_view() {
         if job is .Settled { verdicts: settled } {
             for verdict in settled { verdicts.push(verdict.clone()) }
         }
