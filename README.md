@@ -94,16 +94,16 @@ macOS 27, measured on December 23, 2026:
 
 | Case | Rust | Blood |
 |---|---|---|
-| plan | 568 ms, 45.3 MB | 534 ms, 37.8 MB |
-| cold | 169 ms, 27.7 MB | 134 ms, 14.0 MB |
-| warm | 78.1 ms, 14.4 MB | 57.1 ms, 11.0 MB |
-| small | 13.1 ms, 8.0 MB | 11.2 ms, 4.6 MB |
-| slow | 2.17 s, 26.6 MB | 2.11 s, 14.6 MB |
-| flat | 4.20 s, 19.2 MB | 4.20 s, 8.2 MB |
-| varied | 7.05 s, 18.9 MB | 7.03 s, 8.0 MB |
-| plan, in git | 648 ms, 41.5 MB | 564 ms, 39.1 MB |
-| cold, in git | 178 ms, 27.7 MB | 135 ms, 14.5 MB |
-| warm, in git | 85.3 ms, 14.0 MB | 58.4 ms, 11.2 MB |
+| plan | 574 ms, 45.3 MB | 542 ms, 38.4 MB |
+| cold | 171 ms, 28.2 MB | 142 ms, 14.2 MB |
+| warm | 79.3 ms, 14.5 MB | 58.1 ms, 11.0 MB |
+| small | 14.2 ms, 8.0 MB | 12.4 ms, 4.7 MB |
+| slow | 2.15 s, 27.2 MB | 2.09 s, 14.6 MB |
+| flat | 4.20 s, 19.5 MB | 4.20 s, 8.3 MB |
+| varied | 6.85 s, 18.8 MB | 7.03 s, 8.0 MB |
+| plan, in git | 656 ms, 41.6 MB | 566 ms, 39.2 MB |
+| cold, in git | 182 ms, 27.8 MB | 146 ms, 14.5 MB |
+| warm, in git | 86.3 ms, 14.1 MB | 59.4 ms, 11.2 MB |
 
 - **plan** reads 50,000 files, works out the requests, and stops at the cost
   limit without sending any.
@@ -115,8 +115,9 @@ macOS 27, measured on December 23, 2026:
 - **varied** checks 640 files with mixed delays: mostly 100 to 300 ms, one in
   ten 500 to 1,000 ms, and one in fifty 2 seconds.
 
-The differences in flat and varied are within the noise. Both versions keep 32
-requests open, so the mock's delay sets the time.
+Neither version is faster in flat or varied. Both keep 32 requests open, so the
+mock's delays set the time, and which version comes out slightly ahead in varied
+changes from one run of the benchmark to the next.
 
 ## Differences from the Rust version
 
