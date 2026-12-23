@@ -6,7 +6,7 @@ priv fn pattern_matches(pattern: str, path: str) -> bool {
     patterns.is_match(path)
 }
 
-test "patterns" {
+test "a pattern matches the paths its stars and braces allow" {
     assert pattern_matches("app/**/*.rb", "app/a.rb")
     assert pattern_matches("app/**/*.rb", "app/x/y/a.rb")
     assert !pattern_matches("app/*.rb", "app/x/a.rb")

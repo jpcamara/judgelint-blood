@@ -100,14 +100,18 @@ priv fn RuleJson.from_rule(rule: Rule) -> RuleJson {
 priv fn push_finding(mut out: std.bytes.Bytes, verdict: Verdict, rule: RuleJson) {
     out.push_str("    {\n      \"path\": ")
     push_json_string(mut out, verdict.path)
-    if verdict.lines is .Some(lines) {
-        out.push_str(",\n      \"lines\": [\n        ${lines.first},\n        ${lines.last}\n      ],\n      \"line\": ")
-    } else {
-        out.push_str(",\n      \"lines\": null,\n      \"line\": ")
+    match verdict.place {
+        .Some(.Range { lines, line }) => {
+            out.push_str(",\n      \"lines\": [\n        ${lines.first},\n        ${lines.last}\n      ],\n      \"line\": ")
+            if line is .Some(at) { out.push_u64(at) } else { out.push_str("null") }
+            out.push_str(",\n      \"file\": null")
+        },
+        .Some(.Member { file }) => {
+            out.push_str(",\n      \"lines\": null,\n      \"line\": null,\n      \"file\": ")
+            push_json_string(mut out, file)
+        },
+        .None => out.push_str(",\n      \"lines\": null,\n      \"line\": null,\n      \"file\": null"),
     }
-    if verdict.line is .Some(line) { out.push_u64(line) } else { out.push_str("null") }
-    out.push_str(",\n      \"file\": ")
-    if verdict.file is .Some(file) { push_json_string(mut out, file) } else { out.push_str("null") }
     out.push_str(",\n")
     out.push_bytes(rule.head)
     out.push_str(verdict.status.name())
@@ -141,9 +145,12 @@ priv fn Reporter.findings(reporter: Reporter, mut out: std.io.StdoutWriter, name
 /// The line that breaks the rule, or the range asked about; for a
 /// directory, the file in it.
 priv fn place_of(verdict: Verdict) -> str {
-    if verdict.file is .Some(file) { return clean(file.strip_prefix("${verdict.path}/") ?? file.clone()) }
-    if verdict.line is .Some(line) { return "$line" }
-    if verdict.lines is .Some(lines) { "${lines.first}-${lines.last}" } else { "" }
+    match verdict.place {
+        .Some(.Member { file }) => clean(file.strip_prefix("${verdict.path}/") ?? file.clone()),
+        .Some(.Range { line: .Some(line), .. }) => "$line",
+        .Some(.Range { lines, line: .None }) => "${lines.first}-${lines.last}",
+        .None => "",
+    }
 }
 
 /// A verdict's probability to two places, or a dash when it has none.
@@ -265,11 +272,12 @@ priv fn Reporter.annotation(reporter: Reporter, verdict: Verdict) -> Option<str>
         .Refused => return .None,
         .Excused => return .None,
     }
-    let properties: Vec<str> = ["file=${escape_command(verdict.file ?? verdict.path, true)}"]
-    if verdict.line is .Some(line) {
-        properties.push("line=$line")
-    } else if verdict.lines is .Some(lines) {
-        properties.push("line=${lines.first},endLine=${lines.last}")
+    let file = if verdict.place is .Some(.Member { file }) { file } else { verdict.path }
+    let properties: Vec<str> = ["file=${escape_command(file, true)}"]
+    match verdict.place {
+        .Some(.Range { line: .Some(line), .. }) => properties.push("line=$line"),
+        .Some(.Range { lines, line: .None }) => properties.push("line=${lines.first},endLine=${lines.last}"),
+        .Some(.Member { .. }) | .None => {},
     }
     properties.push("title=${escape_command("judgelint ${rule.id}", true)}")
     let message = escape_command("${rule.message} (${probability_of(verdict)})", false)
@@ -288,14 +296,14 @@ priv fn Reporter.push_sarif_results(reporter: Reporter, mut out: std.bytes.Bytes
         push_json_string(mut out, "${rule.message} (${probability_of(verdict)})")
         out.push_str("\n          },\n          \"locations\": [\n            {\n              \"physicalLocation\": {\n")
         out.push_str("                \"artifactLocation\": {\n                  \"uri\": ")
-        push_json_string(mut out, verdict.file ?? verdict.path)
+        push_json_string(mut out, if verdict.place is .Some(.Member { file }) { file } else { verdict.path })
         out.push_str("\n                },\n                \"region\": ")
-        if verdict.line is .Some(line) {
-            out.push_str("{\n                  \"startLine\": $line\n                }")
-        } else if verdict.lines is .Some(lines) {
-            out.push_str("{\n                  \"startLine\": ${lines.first},\n                  \"endLine\": ${lines.last}\n                }")
-        } else {
-            out.push_str("{}")
+        match verdict.place {
+            .Some(.Range { line: .Some(line), .. }) => out.push_str("{\n                  \"startLine\": $line\n                }"),
+            .Some(.Range { lines, line: .None }) => {
+                out.push_str("{\n                  \"startLine\": ${lines.first},\n                  \"endLine\": ${lines.last}\n                }")
+            },
+            .Some(.Member { .. }) | .None => out.push_str("{}"),
         }
         out.push_str("\n              }\n            }\n          ]\n        }")
         out.push_str(if i + 1 < shown.len() { ",\n" } else { "\n" })

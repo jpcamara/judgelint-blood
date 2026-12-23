@@ -2,7 +2,7 @@
 namespace judgelint
 
 /// The text of `path`, if it's sent.
-fn sent_text(project: Project, path: str) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { Project.Error } {
+priv fn sent_text(project: Project, path: str) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { Project.Error } {
     let text = std.bytes.Bytes.new()
     match project.read_into(path, mut text)? {
         .Text => .Some(text.into_str_lossy()),
@@ -11,7 +11,7 @@ fn sent_text(project: Project, path: str) -> Option<str> needs { std.sys.Fs, std
 }
 
 /// Why `path` isn't sent, if it isn't.
-fn unsent(project: Project, path: str) -> Option<Unsendable> needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { Project.Error } {
+priv fn unsent(project: Project, path: str) -> Option<Unsendable> needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { Project.Error } {
     let text = std.bytes.Bytes.new()
     match project.read_into(path, mut text)? {
         .Text => .None,
@@ -45,7 +45,7 @@ test "reads only regular files inside the project" {
     }
 }
 
-test "binary and large files" {
+test "binary and large files are not sent" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc } {
         let dir = std.test.TempDir.with_prefix("judgelint")?
         defer std.test.TempDir.close_quiet(move dir)

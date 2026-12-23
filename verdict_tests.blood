@@ -1,7 +1,7 @@
 /// Tests for how a probability becomes a verdict.
 namespace judgelint
 
-test "thresholds and the uncertain band" {
+test "a probability passes, fails or is uncertain by its thresholds" {
     let rule = test_rule("smell", "")?
     let id = RuleId.of(0)
     assert Verdict.classify(rule, id, "a.rb", 0.75, 0.4).status == .Violation

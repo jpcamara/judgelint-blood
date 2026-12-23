@@ -62,7 +62,7 @@ test "a judgehint may follow any white space, and a last line keeps its carriage
     assert out == b"1: one\\n2: two\\r\\n" && scan.line_count == 2
 }
 
-test "a directory is its files" {
+test "a directory is sent as its files" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc } {
         let dir = std.test.TempDir.with_prefix("judgelint")?
         defer std.test.TempDir.close_quiet(move dir)

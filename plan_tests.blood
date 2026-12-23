@@ -2,12 +2,12 @@
 namespace judgelint
 
 /// The statuses of a settled job's verdicts.
-fn statuses(job: Job) -> Vec<Status> {
+priv fn statuses(job: Job) -> Vec<Status> {
     if job is .Settled { verdicts } { [verdict.status for verdict in verdicts] } else { [] }
 }
 
 /// The question set a waiting job asks.
-fn set_of(job: Job) -> Option<SetId> {
+priv fn set_of(job: Job) -> Option<SetId> {
     if job is .Waiting { ask } { .Some(ask.set) } else { .None }
 }
 
@@ -94,7 +94,7 @@ test "a change counts only the share of where on its lines" {
 }
 
 /// One model's yes or no to each of two windows.
-fn two_answers(first: Option<f64>, second: Option<f64>) -> Vec<Answers> {
+priv fn two_answers(first: Option<f64>, second: Option<f64>) -> Vec<Answers> {
     let answers = Answers.with_len(0)
     for said in [first, second] {
         if said is .Some(yes) { answers.push(.Some([yes])) } else { answers.push(.None) }
@@ -123,9 +123,9 @@ test "a window no model answered leaves the rule refused unless another breaks i
         let source = Source { path: "app/a.rb", shown_as: .None, origin: .File }
 
         let refused = verdicts_for(run, plan.questions, set, two_answers(.Some(0.1), .None), source, .None)
-        assert refused[0].status == .Refused && refused[0].lines == .Some(Lines { first: 41, last: 80 })
+        assert refused[0].status == .Refused && refused[0].place is .Some(.Range { lines, line: .None }) && lines == Lines { first: 41, last: 80 }
         let broken = verdicts_for(run, plan.questions, set, two_answers(.Some(0.9), .None), source, .None)
-        assert broken[0].status == .Violation && broken[0].lines == .Some(Lines { first: 1, last: 40 })
+        assert broken[0].status == .Violation && broken[0].place is .Some(.Range { lines, .. }) && lines == Lines { first: 1, last: 40 }
         let passed = verdicts_for(run, plan.questions, set, two_answers(.Some(0.1), .Some(0.1)), source, .None)
         assert passed[0].status == .Pass
     }

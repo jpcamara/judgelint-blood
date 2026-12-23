@@ -7,7 +7,7 @@ priv fn convention_of(rule: Rule) -> str {
     if rule.asks is .Convention { text } { text.clone() } else { "" }
 }
 
-test "leads and slugs" {
+test "a bullet gives its lead, its slug and its severity" {
     assert lead("**No silent rescues.** A rescue logs.") == "No silent rescues."
     assert slug("**Components don't fetch.** x") == "components-don-t-fetch"
     assert lead("Use a timeout: always") == "Use a timeout."
@@ -17,7 +17,7 @@ test "leads and slugs" {
     assert unmarked("**Bold**  and\tspaced ") == "Bold and spaced"
 }
 
-test "bullets with examples" {
+test "a bullet keeps the examples under it" {
     let body = "- **No smells.**\n\n  Bad:\n\n  ```ruby\n  SMELL\n  ```\n\n  Good:\n\n  ```ruby\n  fine\n  ```\n"
     let found = bullets(body, 0)
     assert found.len() == 1
@@ -51,7 +51,7 @@ test "severity follows the wording unless the spec sets it" {
     assert [r.severity.name() for r in set] == ["warning", "warning", "warning"]
 }
 
-test "cohorts and scope" {
+test "a cohort by directory gives its rules the directory scope" {
     let features = test_spec(
         "src/features/README.md",
         "---\npaths: [\"src/features/*\"]\ncohort: by_directory\ncontext: [\"src/types.ts\"]\n---\n- One capability per feature.\n",

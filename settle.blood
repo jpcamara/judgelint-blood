@@ -95,10 +95,11 @@ priv fn Judging.worst(judging: Judging, windows: [Window]) -> Option<Verdict> {
     let rule = judging.run.rules[judging.rule]
     let verdict = Verdict.classify(rule, judging.rule, judging.source.path, window.probability, judging.run.config.warn_at())
     if rule.scope != .Directory {
-        verdict.line = if window.place is .Some(place) { line_of(place) } else { .None }
-        verdict.lines = .Some(window.lines)
+        let line: Option<u64> = if window.place is .Some(place) { line_of(place) } else { .None }
+        verdict.place = .Some(.Range { lines: window.lines, line })
     } else if window.place is .Some(place) && judging.source.origin is .Directory { files } {
-        verdict.file = files.find { file => judging.source.member_shown(file) == place }
+        let member = files.find { file => judging.source.member_shown(file) == place }
+        if member is .Some(file) { verdict.place = .Some(.Member { file }) }
     }
     .Some(verdict)
 }
@@ -192,7 +193,7 @@ priv fn Judging.rule_verdict(judging: Judging, open: [Window], excused: [Window]
     let status = status_of(found)
     if status == .Some(.Violation) { return found ?? refusal }
     if refused is .Some(lines) {
-        if judging.run.rules[judging.rule].scope != .Directory { refusal.lines = .Some(lines) }
+        if judging.run.rules[judging.rule].scope != .Directory { refusal.place = .Some(.Range { lines, line: .None }) }
         return refusal
     }
     if status == .Some(.Uncertain) { return found ?? refusal }

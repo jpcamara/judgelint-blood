@@ -3,7 +3,7 @@
 namespace judgelint
 
 /// Runs judgelint with `args` and returns its exit status.
-fn run_with(args: [str]) -> u8
+priv fn run_with(args: [str]) -> u8
     needs { http.Client, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc }
 {
     let given: Vec<std.bytes.Bytes> = [std.bytes.Bytes.from_vec(std.bytes.of_str(arg)) for arg in args]

@@ -20,7 +20,7 @@ priv fn is_close(a: f64, b: f64) -> bool {
     (a - b).abs() < 1e-9
 }
 
-test "defaults to jev on typesafe" {
+test "the model defaults to jev on typesafe" {
     provide { std.sys.Env.Test } {
         let config = config_of("", .None)?
         let jev = config.models[0]
@@ -32,7 +32,7 @@ test "defaults to jev on typesafe" {
     }
 }
 
-test "models as provider and model" {
+test "a model is written as provider and model" {
     provide { std.sys.Env.Test } {
         let yaml = "models: [typesafe, \"cloudflare:clef\", \"openrouter:typesafe/jev-1.13\"]\nthreshold: 0.6\n"
         let config = config_of(yaml, .None)?
@@ -50,7 +50,7 @@ test "the model flag replaces the file's models" {
     }
 }
 
-test "a custom endpoint" {
+test "a custom endpoint is read from a mapping" {
     provide { std.sys.Env.Test } {
         let custom = endpoint_of("{api_base: \"https://gateway.example.com\", model: decider, auth: none, protocol: decisions, price_per_million: 0.5, batch_size: 8}")?
         assert custom.label() == "custom:decider"
@@ -99,7 +99,7 @@ test "rejects unknown keys and bad values" {
     }
 }
 
-test "numbers in exponent form" {
+test "a number may be written in exponent form" {
     provide { std.sys.Env.Test } {
         assert is_close(config_of("max_cost_usd: 1.0e-07\n", .None)?.max_cost_usd, 1e-7)
     }

@@ -25,7 +25,7 @@ priv fn read_yes(protocol: Protocol, data: str, questions: [Question]) -> Vec<Op
     firsts
 }
 
-test "System One body" {
+test "a System One body carries the state and the questions by key" {
     let smell = asked_about("smell", "yes_means: It smells.\nno_means: It doesn't.", 1, 40)?
     let plain = asked_about("plain", "", 41, 80)?
     let body = body_of(.SystemOne, .Some("jev-latest"), "\"SMELL\"", [smell.clone(), plain.clone()], [])
@@ -35,7 +35,7 @@ test "System One body" {
     assert body_of(.SystemOne, .None, "\"x\"", [], []) == "{\"state\":\"x\",\"questions\":{}}"
 }
 
-test "Decisions body" {
+test "a Decisions body carries the model, the input and a list of questions" {
     let smell = asked_about("smell", "yes_means: It smells.\nno_means: It doesn't.", 1, 40)?
     let plain = asked_about("plain", "", 1, 40)?
     let body = body_of(.Decisions, .Some("gpt-6-luna"), "\"fine\"", [smell.clone(), plain.clone()], [])

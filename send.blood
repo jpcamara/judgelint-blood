@@ -57,6 +57,7 @@ priv struct Stale {
 
 /// Requests ready to send.
 priv struct Ready {
+    /// On their own, as the client takes them.
     requests: Vec<http.ClientRequest> = []
     /// The place in the plan of each.
     indices: Vec<u64> = []
@@ -209,6 +210,14 @@ priv struct Retry {
     wait: std.time.Duration = std.time.millis(0)
 }
 
+/// A job with requests in the window.
+@derive(Copy)
+priv struct Pending {
+    job: JobId
+    /// How many of its requests haven't been answered.
+    open: u64
+}
+
 /// What the sending task keeps from window to window.
 priv struct Receiver {
     /// Makes ready what's sent again, and every window when no other task does.
@@ -219,12 +228,11 @@ priv struct Receiver {
     /// The window's first request.
     priv from: u64 = 0
     /// The window's waiting jobs.
-    priv jobs: Vec<JobId> = []
+    priv jobs: Vec<Pending> = []
     /// For each of the window's requests, its job's place in `jobs`.
     priv slots: Vec<u64> = []
-    /// For each job in `jobs`, how many of its requests haven't been answered.
-    priv open: Vec<u64> = []
-    /// For each job in `jobs`, each model's answers.
+    /// A row for each job in `jobs`, with each model's answers. Kept from
+    /// window to window, so it may be longer than the window needs.
     priv answers: Vec<Answers> = []
     priv values: Vec<f64> = []
     priv reader: Cache.Reader = Cache.Reader {}
@@ -252,23 +260,21 @@ priv fn requests_of_job(requests: [Request], at: u64) -> u64 {
 /// ended in the middle of keeps the answers it has.
 priv fn Receiver.open_window(mut receiver: Receiver, run: Run, plan: Plan, from: u64, end: u64) {
     let models = run.models.len()
-    let last = receiver.jobs.len()
-    let carried = last > 0 && receiver.jobs[last - 1] == plan.requests[from].job
-    let open = if carried { receiver.open[last - 1] } else { 0 }
+    let last: Option<Pending> = try receiver.jobs.pop()
+    let row = receiver.jobs.len()
     receiver.jobs.clear()
-    receiver.open.clear()
-    if carried {
-        for model in 0..models { receiver.answers.swap(model, (last - 1) * models + model) }
-        receiver.jobs.push(plan.requests[from].job)
-        receiver.open.push(open)
+    if last is .Some(pending) && pending.job == plan.requests[from].job {
+        // Its answers move to the first row.
+        for model in 0..models { receiver.answers.swap(model, row * models + model) }
+        receiver.jobs.push(pending)
     }
     receiver.from = from
     receiver.slots.clear()
     for at in from..end {
         let job = plan.requests[at].job
-        if receiver.jobs.is_empty() || receiver.jobs[receiver.jobs.len() - 1] != job {
-            receiver.jobs.push(job)
-            receiver.open.push(requests_of_job(plan.requests, at))
+        let same = !receiver.jobs.is_empty() && receiver.jobs[receiver.jobs.len() - 1].job == job
+        if !same {
+            receiver.jobs.push(Pending { job, open: requests_of_job(plan.requests, at) })
             while receiver.answers.len() < receiver.jobs.len() * models { receiver.answers.push(Answers {}) }
             let count = if plan.jobs[job] is .Waiting { ask } { plan.sets[ask.set].questions.len() } else { 0 }
             for model in 0..models { receiver.answers[(receiver.jobs.len() - 1) * models + model].reset(count) }
@@ -313,7 +319,7 @@ priv fn Receiver.keep(mut receiver: Receiver, run: Run, plan: Plan, index: u64, 
         run.cache.insert(mut receiver.added, key, values) catch { bad => fail .Cache { bad } }
         receiver.answers[slot * run.models.len() + request.model.index()].set(places[i].to_u64(), values)
     }
-    receiver.open[slot] -= 1
+    receiver.jobs[slot].open -= 1
 }
 
 /// Reads what came back for the request at `index`, sent `attempt` times.
@@ -370,8 +376,8 @@ priv fn Receiver.fill_cached(mut receiver: Receiver, run: Run, plan: Plan, ask: 
 /// earlier answers can't be read from the cache fails the run.
 priv fn Receiver.settle(mut receiver: Receiver, run: Run, plan: Plan) needs { std.sys.Fs } {
     for slot in 0..receiver.jobs.len() {
-        if receiver.open[slot] != 0 { continue }
-        let job = receiver.jobs[slot]
+        let Pending { job, open } = receiver.jobs[slot]
+        if open != 0 { continue }
         let ask = if plan.jobs[job] is .Waiting { ask } { ask } else { continue }
         if (try receiver.fill_cached(run, plan, ask, slot)) is .Err(bad) {
             receiver.fail_at(receiver.from, .Cache { bad })

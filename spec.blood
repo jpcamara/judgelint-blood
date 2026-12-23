@@ -311,7 +311,7 @@ priv fn has_word(text: str, words: [str]) -> bool {
     }
 }
 
-/// Praxis's reading: "should" and "prefer" are advice, anything else is a rule.
+/// Advice or a rule, as praxis reads a spec: "should" and "prefer" are advice, anything else is a rule.
 pub fn severity_of(text: str) -> Severity {
     let advisory = has_word(text, ["should", "prefer", "ideally", "consider"])
     if advisory && !has_word(text, ["must", "never", "always"]) { .Warning } else { .Error }

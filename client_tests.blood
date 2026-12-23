@@ -23,7 +23,7 @@ priv fn client_error(yaml: str) -> str needs { std.sys.Env } fails { Config.Erro
 
 // Error bodies from TypeSafe, Celeris, OpenAI, OpenRouter, and Cloudflare,
 // plus Vercel's and the local proxies' shapes.
-test "details" {
+test "an error detail is the message the provider gave" {
     assert error_detail("{\"detail\":{\"error_type\":\"authentication_error\",\"message\":\"Cannot authenticate.\"}}") == "Cannot authenticate."
     assert error_detail("{\"detail\":[{\"loc\":[\"body\",\"bogus\"],\"msg\":\"unknown field\",\"type\":\"value_error\"}]}") == "unknown field"
     assert error_detail("{\"detail\":[{\"msg\":\"a\"},{\"msg\":\"b\"}]}") == "a; b"
@@ -51,7 +51,7 @@ test "says what a preset still needs" {
 }
 
 // Every preset resolves to the endpoint its provider documents.
-test "preset URLs" {
+test "each preset sends to its provider's URL" {
     provide { std.sys.Env.Test } {
         std.sys.Env.Test.set("CLOUDFLARE_ACCOUNT_ID", "acct")
         let expected = [

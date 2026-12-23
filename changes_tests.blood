@@ -2,16 +2,16 @@
 namespace judgelint
 
 /// The lines recorded for `path`.
-fn changed_lines_of(changes: Changes, path: str) -> Vec<u32> {
+priv fn changed_lines_of(changes: Changes, path: str) -> Vec<u32> {
     if changes.get(path) is .Some(.Lines { lines }) { lines.clone() } else { [] }
 }
 
-test "hunks" {
+test "a hunk changes the lines it adds, or the line above what it removes" {
     let changes = Changes.from_diff("+++ b/a.rb\n@@ -1,0 +2,2 @@\n+x\n+y\n@@ -9 +10,0 @@\n-z\n+++ /dev/null\n")
     assert changed_lines_of(changes, "a.rb") == [2, 3, 10]
 }
 
-test "files in a diff" {
+test "a diff names each file it changes" {
     let diff = std.text.join([
         "diff --git a/app/a.rb b/app/a.rb",
         "--- a/app/a.rb",
@@ -65,7 +65,7 @@ test "an added line that looks like a header is still a line" {
     assert changed_lines_of(changes, "a.rb") == [2, 3, 56]
 }
 
-test "quoted paths" {
+test "a quoted path in a diff is unquoted" {
     let changes = Changes.from_diff("+++ \"b/tab\\there \\\"q\\\" \\303\\251.rb\"\n@@ -0,0 +1 @@\n+x\n")
     assert changes.paths() == ["tab\there \"q\" \u{e9}.rb"]
 }

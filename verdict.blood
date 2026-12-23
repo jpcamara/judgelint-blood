@@ -30,18 +30,23 @@ pub fn Status.name(status: Status) -> str {
 }
 
 /// A rule's outcome for a file or directory.
+/// Where in its path a verdict points.
+pub enum Verdict.Place {
+    /// The range of a file the verdict came from, and the line in it that
+    /// breaks the rule, when the model could say.
+    Range { lines: Lines, line: Option<u64> }
+    /// The file in a directory that breaks the rule.
+    Member { file: str }
+}
+
 pub struct Verdict {
     rule: RuleId
     path: str
     status: Status
     /// The probability the code breaks the rule.
     probability: Option<f64> = .None
-    /// The range the verdict came from.
-    lines: Option<Lines> = .None
-    /// The line in it that breaks the rule, when the model could say.
-    line: Option<u64> = .None
-    /// The file in a directory that does.
-    file: Option<str> = .None
+    /// Where in the path it points, when it points anywhere.
+    place: Option<Verdict.Place> = .None
     /// The answer an example should have had.
     expected: Option<Expected> = .None
 }

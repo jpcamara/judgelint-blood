@@ -27,7 +27,7 @@ priv fn alike(last: u8) -> [u8; 32] {
     key
 }
 
-test "stores, reads and replaces" {
+test "a cache stores, reads and replaces answers" {
     provide { std.sys.MemFs } {
         let a = Cache.key("q", "s", "m")
         let b = Cache.key("q2", "s", "m")
@@ -146,7 +146,7 @@ test "the latest answer wins across saves" {
     }
 }
 
-test "many answers over two runs" {
+test "a second run adds its answers to the first run's" {
     provide { std.sys.MemFs } {
         {
             let cache = Cache.open(TEST_CACHE)?

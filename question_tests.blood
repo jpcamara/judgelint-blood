@@ -5,7 +5,7 @@ priv fn verdict_question(rule: Rule, first: u64, last: u64, move changed: Option
     Question.new(rule, Lines { first, last }, .Verdict, .None, move changed)
 }
 
-test "wording" {
+test "a question is worded for its scope and its lines" {
     let window = verdict_question(test_rule("smell", "")?, 41, 80, .None)
     assert window.key == "smell.41-80"
     assert window.instructions == "Look at lines 41-80 of the file; the rest is context. Does this code smell? Answer yes only when those lines do it, not when the question doesn't apply."
