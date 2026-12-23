@@ -80,7 +80,7 @@ struct TestFile {
 /// model limited by `limits` and no cache.
 priv fn test_plan(limits: str, move rules: Vec<Rule>, files: [TestFile]) -> Plan
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc, std.tasks.Tasks }
-    fails { std.sys.IoError, Config.Error, Client.Error, Cache.Error, Project.Error, PlanFailure }
+    fails { std.sys.IoError, Config.Error, Client.Error, Project.Error, PlanFailure }
 {
     let dir = std.test.TempDir.with_prefix("judgelint")?
     defer std.test.TempDir.close_quiet(move dir)

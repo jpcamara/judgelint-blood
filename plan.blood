@@ -674,8 +674,8 @@ pub struct Plan {
 }
 
 /// Adds a note about the file at `at`.
-priv fn Planner.note(mut planner: Planner, at: u64, text: str) {
-    planner.out.notes.push(Note { at, text: text.clone() })
+priv fn Planner.note(mut planner: Planner, at: u64, move text: str) {
+    planner.out.notes.push(Note { at, text })
 }
 
 /// Plans the file at `at`, read by name from `dir` when its directory is
