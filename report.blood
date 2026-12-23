@@ -68,22 +68,6 @@ pub fn push_json_string(mut out: std.bytes.Bytes, text: str) {
     }
 }
 
-/// Appends a number as JSON, as the Rust version's reports write one: the
-/// shortest digits that read back the same, with an exponent only below
-/// 0.00001 or from 1e16 up.
-pub fn push_json_number(mut out: std.bytes.Bytes, number: f64) {
-    let text = "$number"
-    if number >= 0.00001 && number < 0.0001 && (try text.find("e")) is .Ok(e) {
-        out.push_str("0.0000")
-        let digits: [u8] = text[..e]
-        for b in digits {
-            if b != '.' { out.push_byte(b) }
-        }
-        return
-    }
-    out.push_str(text)
-}
-
 /// Appends the run's requests, tokens and cost as a JSON object's members.
 priv fn push_usage(mut out: std.bytes.Bytes, usage: Usage) {
     out.push_str("  \"usage\": {\n    \"requests\": ${usage.requests},\n    \"input_tokens\": ${usage.input_tokens},\n    \"cost_usd\": ")

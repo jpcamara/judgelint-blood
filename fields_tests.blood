@@ -1,0 +1,57 @@
+/// Tests of reading YAML mappings: what a plain scalar is, and what is refused.
+namespace judgelint
+
+test "a plain scalar reads as null, a boolean, a number or text" {
+    assert Plain.read("") == .Null && Plain.read("~") == .Null && Plain.read("NULL") == .Null
+    assert Plain.read("nULL") == .Text
+    assert Plain.read("yes") == .Flag { on: true } && Plain.read("oN") == .Flag { on: true }
+    assert Plain.read("N") == .Flag { on: false } && Plain.read("FALSE") == .Flag { on: false }
+    assert Plain.read("5") == .Whole { negative: false, size: 5 }
+    assert Plain.read("-0x1F") == .Whole { negative: true, size: 31 }
+    assert Plain.read("1_000") == .Whole { negative: false, size: 1000 }
+    assert Plain.read("0o17") == .Whole { negative: false, size: 15 }
+    assert Plain.read("0B11") == .Whole { negative: false, size: 3 }
+    assert Plain.read("017") == .Number { value: 17.0 }
+    assert Plain.read("5.") == .Number { value: 5.0 } && Plain.read("-.5e-3") == .Number { value: -0.0005 }
+    assert Plain.read("99999999999999999999") == .Number { value: 1e20 }
+    assert Plain.read("-.inf") == .Number { value: std.f64.NEG_INFINITY }
+}
+
+test "what only looks like a number is text" {
+    for text in ["1__0", "1_", "_1", "0x", "0xG", "0b2", "0o8", "1_000.5", "1e", "1.2.3", "12:30:00", "inf", "nan", "+", ".", "--1"] {
+        assert Plain.read(text) == .Text
+    }
+}
+
+test "a tag of its own or a key written twice is refused" {
+    let tagged = try Fields.parse("severity: !ruby/sym warning\n", "a.md")
+    assert tagged is .Err(bad) && bad.message() == "a.md: unsupported tag `!ruby/sym`"
+    let core = Fields.parse("severity: !!str warning\n", "a.md")?
+    assert core.text(core.root, "severity")? == .Some("warning")
+    let twice = try Fields.parse("models:\n  - provider: a\n    provider: b\n", "c.yml")
+    assert twice is .Err(bad) && bad.message() == "c.yml: duplicate mapping key: provider"
+}
+
+test "an alias stands for what it names" {
+    let fields = Fields.parse("first: &globs [\"a/*\", b]\nsecond: *globs\n", "a.md")?
+    assert fields.list(fields.root, "second")? == .Some(["a/*", "b"])
+}
+
+test "typed reads refuse a number where text goes, and text where a number goes" {
+    let fields = Fields.parse("model: 5\nname: \"5\"\nprice: \"0.5\"\nsize: 0x10\nhalf: 1.5\npaths: [a, yes]\n", "c.yml")?
+    assert (try fields.typed_text(fields.root, "model")) is .Err(bad) && bad.message() == "c.yml: model must be text"
+    assert fields.text(fields.root, "model")? == .Some("5")
+    assert fields.typed_text(fields.root, "name")? == .Some("5")
+    assert fields.number(fields.root, "price")? == .Some(0.5)
+    assert (try fields.typed_number(fields.root, "price")) is .Err(_)
+    assert fields.count(fields.root, "size")? == .Some(16)
+    assert (try fields.count(fields.root, "half")) is .Err(_)
+    assert (try fields.list(fields.root, "paths")) is .Err(bad) && bad.message() == "c.yml: paths must be text, or a list of texts"
+}
+
+test "a value goes out as the JSON the Rust version sent" {
+    let fields = Fields.parse("options: {on: yes, n: 1_000, low: -0x10, f: 1e3, big: 1e16, s: \"5\", none: ~, list: [1.5, a]}\n", "c.yml")?
+    let out = std.bytes.Bytes.new()
+    if fields.value(fields.root, "options") is .Some(node) { fields.push_json(node, mut out) }
+    assert out.to_str()? == "{\"on\":true,\"n\":1000,\"low\":-16,\"f\":1000.0,\"big\":1e16,\"s\":\"5\",\"none\":null,\"list\":[1.5,\"a\"]}"
+}

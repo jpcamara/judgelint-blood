@@ -222,7 +222,7 @@ priv fn extra_headers(fields: Fields, entry: yaml.NodeId) -> Vec<ExtraHeader> fa
     let map = fields.mapping(.Some(entry), "headers")? ?? return []
     let found: Vec<ExtraHeader> = []
     for name in move fields.keys(map) {
-        let value = fields.text(.Some(map), name)? ?? ""
+        let value = fields.typed_text(.Some(map), name)? ?? fail fields.wrong(name, "text")
         found.retain { header => header.name != name }
         found.push(ExtraHeader { name, value })
     }
@@ -237,7 +237,9 @@ priv fn provider_options(fields: Fields, entry: yaml.NodeId) -> Vec<JsonMember> 
     let json = std.bytes.Bytes.new()
     for name in move fields.keys(map) {
         json.clear()
-        if fields.doc.get(map, name) is .Some(value) { fields.push_json(value, mut json) }
+        let value = fields.doc.get(map, name) ?? continue
+        if !fields.is_json(value) { fail fields.wrong(name, "a number JSON can hold") }
+        fields.push_json(value, mut json)
         let member = JsonMember { name, json: json.to_str() ?? "null" }
         let known = found.find_index({ other => other.name == member.name })
         if known is .Some(at) { found[at] = member } else { found.push(member) }
@@ -248,21 +250,21 @@ priv fn provider_options(fields: Fields, entry: yaml.NodeId) -> Vec<JsonMember> 
 priv fn settings_from_mapping(fields: Fields, entry: yaml.NodeId) -> ModelSettings fails { BadYaml } {
     fields.allow_only(entry, MODEL_KEYS)?
     let at: Option<yaml.NodeId> = .Some(entry)
-    let protocol: Option<Protocol> = match fields.text(at, "protocol")? {
+    let protocol: Option<Protocol> = match fields.typed_text(at, "protocol")? {
         .Some(name) => .Some(Protocol.from_name(name) ?? fail fields.unknown_variant(name, ["system_one", "decisions"])),
         .None => .None,
     }
     ModelSettings {
-        provider: fields.text(at, "provider")?,
-        model: fields.text(at, "model")?,
-        api_base: fields.text(at, "api_base")?,
-        path: fields.text(at, "path")?,
+        provider: fields.typed_text(at, "provider")?,
+        model: fields.typed_text(at, "model")?,
+        api_base: fields.typed_text(at, "api_base")?,
+        path: fields.typed_text(at, "path")?,
         protocol,
-        auth: fields.text(at, "auth")?,
-        api_key_env: fields.text(at, "api_key_env")?,
+        auth: fields.typed_text(at, "auth")?,
+        api_key_env: fields.typed_text(at, "api_key_env")?,
         headers: extra_headers(fields, entry)?,
         provider_options: provider_options(fields, entry)?,
-        price_per_million: fields.number(at, "price_per_million")?,
+        price_per_million: fields.typed_number(at, "price_per_million")?,
         batch_size: fields.count(at, "batch_size")?,
         max_state_tokens: fields.count(at, "max_state_tokens")?,
         max_request_tokens: fields.count(at, "max_request_tokens")?,
@@ -386,7 +388,7 @@ pub fn Endpoint.from_name(text: str) -> Endpoint needs { std.sys.Env } fails { C
 /// The endpoint one entry of `models` gives: a name, or a mapping.
 pub fn Endpoint.from_entry(fields: Fields, entry: yaml.NodeId) -> Endpoint needs { std.sys.Env } fails { ConfigError } {
     match fields.doc.kind(entry) {
-        .Scalar => Endpoint.from_name(fields.doc.as_str(entry) ?? "")?,
+        .Scalar => Endpoint.from_name(fields.name(entry) ?? fail .BadEntry)?,
         .Map => {
             let settings = settings_from_mapping(fields, entry) catch { bad => fail .Yaml { bad } }
             endpoint_from_settings(move settings)?

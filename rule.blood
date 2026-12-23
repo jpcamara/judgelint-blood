@@ -145,22 +145,23 @@ priv const FRONTMATTER_KEYS: [str; 15] = [
     "context", "severity", "threshold", "message", "type",
 ]
 
-/// The scope at `scope`, or the one its older name `cohort` gives.
+/// The scope at `scope`, or the one its older name `cohort` gives. Both
+/// are checked when both are there.
 priv fn scope_of(fields: Fields) -> Option<Scope> fails { BadYaml } {
-    if fields.text(fields.root, "scope")? is .Some(name) {
-        return match name {
-            "window" => .Some(.Window),
-            "file" => .Some(.File),
-            "directory" => .Some(.Directory),
-            _ => fail fields.unknown_variant(name, ["window", "file", "directory"]),
-        }
+    let scope: Option<Scope> = match fields.text(fields.root, "scope")? {
+        .Some("window") => .Some(.Window),
+        .Some("file") => .Some(.File),
+        .Some("directory") => .Some(.Directory),
+        .Some(other) => fail fields.unknown_variant(other, ["window", "file", "directory"]),
+        .None => .None,
     }
-    let cohort = fields.text(fields.root, "cohort")? ?? return .None
-    match cohort {
-        "by_file" => .Some(.File),
-        "by_directory" => .Some(.Directory),
-        _ => fail fields.unknown_variant(cohort, ["by_file", "by_directory"]),
+    let cohort: Option<Scope> = match fields.text(fields.root, "cohort")? {
+        .Some("by_file") => .Some(.File),
+        .Some("by_directory") => .Some(.Directory),
+        .Some(other) => fail fields.unknown_variant(other, ["by_file", "by_directory"]),
+        .None => .None,
     }
+    if scope.is_some() { scope } else { cohort }
 }
 
 /// The failing answer. YAML may read yes and no as booleans.
