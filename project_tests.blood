@@ -2,7 +2,7 @@
 namespace judgelint
 
 /// The text of `path`, if it's sent.
-fn sent_text(project: Project, path: str) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { ProjectError } {
+fn sent_text(project: Project, path: str) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { Project.Error } {
     let text = std.bytes.Bytes.new()
     match project.read_into(path, mut text)? {
         .Text => .Some(text.into_str_lossy()),
@@ -11,7 +11,7 @@ fn sent_text(project: Project, path: str) -> Option<str> needs { std.sys.Fs, std
 }
 
 /// Why `path` isn't sent, if it isn't.
-fn unsent(project: Project, path: str) -> Option<Unsendable> needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { ProjectError } {
+fn unsent(project: Project, path: str) -> Option<Unsendable> needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { Project.Error } {
     let text = std.bytes.Bytes.new()
     match project.read_into(path, mut text)? {
         .Text => .None,
@@ -31,7 +31,7 @@ test "reads only regular files inside the project" {
         std.sys.Fs.symlink("a.rb", "$root/app/same.rb")?
         std.sys.Fs.symlink(secret, "$root/app/out.rb")?
         std.sys.Fs.symlink(outside.path(), "$root/linked")?
-        let project = Project.open(Git.in_dir(root), .WorkingTree)?
+        let project = Project.open(Git.from_dir(root), .WorkingTree)?
         defer Project.close(move project)
 
         assert sent_text(project, "app/a.rb")? == .Some("inside\n")
@@ -53,7 +53,7 @@ test "binary and large files" {
         write_in(root, "blob", b"x\0y")?
         std.sys.Fs.write("$root/big", Vec.filled(MAX_FILE_BYTES + 1, 'x'))?
         std.sys.Fs.write("$root/latin.rb", b"caf\xe9\n")?
-        let project = Project.open(Git.in_dir(root), .WorkingTree)?
+        let project = Project.open(Git.from_dir(root), .WorkingTree)?
         defer Project.close(move project)
         assert unsent(project, "blob")? is .Some(.Binary)
         assert unsent(project, "big")? is .Some(.TooLarge)
@@ -72,7 +72,7 @@ test "a config must be a small regular file inside" {
         let dir = std.test.TempDir.with_prefix("judgelint")?
         defer std.test.TempDir.close_quiet(move dir)
         let root = dir.path()
-        let project = Project.open(Git.in_dir(root), .WorkingTree)?
+        let project = Project.open(Git.from_dir(root), .WorkingTree)?
         defer Project.close(move project)
         assert project.read_config(".judgelint.yml")? is .None
         std.sys.Fs.symlink(secret, "$root/.judgelint.yml")?
@@ -94,13 +94,13 @@ test "a pull request is read as committed" {
         write_in(root, "app/a.rb", b"written over\n")?
         write_in(root, "app/new.rb", b"untracked\n")?
         {
-            let pull_request = Project.open(Git.in_dir(root), .Tracked)?
+            let pull_request = Project.open(Git.from_dir(root), .Tracked)?
             defer Project.close(move pull_request)
             assert sent_text(pull_request, "app/a.rb")? == .Some("committed\n")
             assert unsent(pull_request, "app/new.rb")? is .Some(.Ignored)
         }
         // The working tree otherwise.
-        let project = Project.open(Git.in_dir(root), .WorkingTree)?
+        let project = Project.open(Git.from_dir(root), .WorkingTree)?
         defer Project.close(move project)
         assert sent_text(project, "app/a.rb")? == .Some("written over\n")
         assert sent_text(project, "app/new.rb")? == .Some("untracked\n")
@@ -114,7 +114,7 @@ test "a path to nothing doesn't lead to a file" {
         let root = dir.path()
         std.sys.Fs.symlink("missing.rb", "$root/link.rb")?
         std.sys.Fs.symlink("/nowhere/at/all.rb", "$root/out.rb")?
-        let project = Project.open(Git.in_dir(root), .WorkingTree)?
+        let project = Project.open(Git.from_dir(root), .WorkingTree)?
         defer Project.close(move project)
         for path in ["link.rb", "out.rb", "missing.rb", "no/such/dir.rb"] {
             assert unsent(project, path)? is .Some(.Excluded { why }) && why == "$path doesn't lead to a file"
@@ -130,7 +130,7 @@ test "a file is read by name from its open directory, or the long way" {
         write_in(root, "app/models/a.rb", b"one\n")?
         std.sys.Fs.symlink("a.rb", "$root/app/models/same.rb")?
         std.sys.Fs.symlink("models", "$root/app/linked")?
-        let project = Project.open(Git.in_dir(root), .WorkingTree)?
+        let project = Project.open(Git.from_dir(root), .WorkingTree)?
         defer Project.close(move project)
         let models = project.open_dir("app/models")?
         defer std.os.DirFd.close_quiet(move models)
@@ -160,7 +160,7 @@ test "patterns find files and directories outside what's hidden" {
         write_in(root, "app/.cache/c.rb", b"x\n")?
         write_in(root, ".judgelint/rules/r.md", b"x\n")?
         std.sys.Fs.symlink("app", "$root/linked")?
-        let project = Project.open(Git.in_dir(root), .WorkingTree)?
+        let project = Project.open(Git.from_dir(root), .WorkingTree)?
         defer Project.close(move project)
         assert project.expand(["**/*.rb"])? == ["app/b.rb", "app/models/a.rb"]
         assert project.expand(["app/*.rb", "app/b.rb"])? == ["app/b.rb"]

@@ -65,7 +65,7 @@ pub fn changed_share(spread: [f64], places: [ChoiceOption], lines: [u64]) -> f64
     let on_lines = 0.0
     for i in 0..spread.len() {
         total += spread[i]
-        if i < places.len() && line_of(places[i].name) is .Some(line) && lines.any(|changed| changed == line) {
+        if i < places.len() && line_of(places[i].name) is .Some(line) && lines.any({ changed => changed == line }) {
             on_lines += spread[i]
         }
     }
@@ -98,7 +98,7 @@ priv fn Judging.worst(judging: Judging, windows: [Window]) -> Option<Verdict> {
         verdict.line = if window.place is .Some(place) { line_of(place) } else { .None }
         verdict.lines = .Some(window.lines)
     } else if window.place is .Some(place) && judging.source.origin is .Directory { files } {
-        verdict.file = files.find(|file| judging.source.member_shown(file) == place)
+        verdict.file = files.find { file => judging.source.member_shown(file) == place }
     }
     .Some(verdict)
 }

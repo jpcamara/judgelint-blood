@@ -27,7 +27,7 @@ test "a change keeps every changed path but deletions and directories" {
         write_in(root, "app/a.rb", "x\n")?
         write_in(root, "vendor/sub/x.rb", "x\n")?
         std.sys.Fs.symlink("nowhere.rb", "$root/app/link.rb")?
-        let project = Project.open(Git.in_dir(root), .WorkingTree)?
+        let project = Project.open(Git.from_dir(root), .WorkingTree)?
         defer Project.close(move project)
         let changes = Changes {}
         changes.add_names("M\0app/a.rb\0A\0app/link.rb\0D\0app/gone.rb\0M\0vendor/sub\0")

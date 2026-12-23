@@ -34,7 +34,7 @@ priv struct Tally {
 }
 
 /// Counts the verdicts by status.
-priv fn Tally.of(verdicts: [Verdict]) -> Tally {
+priv fn Tally.from_verdicts(verdicts: [Verdict]) -> Tally {
     let tally = Tally {}
     for verdict in verdicts {
         match verdict.status {
@@ -85,7 +85,7 @@ priv struct RuleJson {
 }
 
 /// The JSON every finding of `rule` starts with, and its message.
-priv fn RuleJson.of(rule: Rule) -> RuleJson {
+priv fn RuleJson.from_rule(rule: Rule) -> RuleJson {
     let head = std.bytes.Bytes.new()
     head.push_str("      \"rule\": ")
     push_json_string(mut head, rule.id)
@@ -127,11 +127,11 @@ priv fn Reporter.findings(reporter: Reporter, mut out: std.io.StdoutWriter, name
     fails { std.sys.IoError }
 {
     let by_rule: std.arena.Arena<RuleId, RuleJson> = std.arena.Arena.with_capacity(reporter.rules.len())
-    for rule in reporter.rules.values_view() { by_rule.alloc(RuleJson.of(rule)) }
+    for rule in reporter.rules.values_view() { by_rule.alloc(RuleJson.from_rule(rule)) }
     text.push_str(if verdicts.is_empty() { "  \"$name\": []\n}\n" } else { "  \"$name\": [\n" })
-    for i in 0..verdicts.len {
+    for i in 0..verdicts.len() {
         push_finding(mut text, verdicts[i], by_rule[verdicts[i].rule])
-        text.push_str(if i + 1 < verdicts.len { ",\n" } else { "\n  ]\n}\n" })
+        text.push_str(if i + 1 < verdicts.len() { ",\n" } else { "\n  ]\n}\n" })
         out.write_bytes(text)?
         text.clear()
     }
@@ -155,7 +155,7 @@ priv fn probability_of(verdict: Verdict) -> str {
 /// colored or not.
 priv fn Reporter.cell(reporter: Reporter, text: str, width: u64, style: Style) -> str {
     let count = std.text.char_count(text)
-    "${reporter.paint.call(text, style)}${" ".repeat(if width > count { width - count } else { 0 })}"
+    "${reporter.paint.styled(text, style)}${" ".repeat(if width > count { width - count } else { 0 })}"
 }
 
 /// Errors are red, warnings and uncertain findings yellow, the rest dim.
@@ -186,19 +186,19 @@ priv fn Reporter.line(reporter: Reporter, verdict: Verdict, width: u64, places: 
     let status = reporter.cell("$mark $label", 12, tone)
     let id = reporter.cell(clean(rule.id), width, .Dim)
     let place = reporter.cell(place_of(verdict), places, .Cyan)
-    "  $status $id  $place ${reporter.paint.call(probability_of(verdict), tone)}  ${clean(rule.message)}\n"
+    "  $status $id  $place ${reporter.paint.styled(probability_of(verdict), tone)}  ${clean(rule.message)}\n"
 }
 
 /// The last line of the text format: how many files, and how they came out.
 priv fn Reporter.summary(reporter: Reporter, verdicts: [Verdict], file_count: u64) -> str {
-    let counts = Tally.of(verdicts)
+    let counts = Tally.from_verdicts(verdicts)
     let tone: Style = if counts.violation == 0 { .BoldGreen } else { .BoldRed }
     let noun = if file_count == 1 { "file" } else { "files" }
-    let parts: Vec<str> = ["$file_count $noun", reporter.paint.call("${counts.violation} violations", tone)]
-    if counts.uncertain > 0 { parts.push(reporter.paint.call("${counts.uncertain} uncertain", .Yellow)) }
-    if counts.skipped > 0 { parts.push(reporter.paint.call("${counts.skipped} skipped", .Dim)) }
-    if counts.refused > 0 { parts.push(reporter.paint.call("${counts.refused} refused by the model", .Dim)) }
-    if counts.excused > 0 { parts.push(reporter.paint.call("${counts.excused} excused by judgehints", .Dim)) }
+    let parts: Vec<str> = ["$file_count $noun", reporter.paint.styled("${counts.violation} violations", tone)]
+    if counts.uncertain > 0 { parts.push(reporter.paint.styled("${counts.uncertain} uncertain", .Yellow)) }
+    if counts.skipped > 0 { parts.push(reporter.paint.styled("${counts.skipped} skipped", .Dim)) }
+    if counts.refused > 0 { parts.push(reporter.paint.styled("${counts.refused} refused by the model", .Dim)) }
+    if counts.excused > 0 { parts.push(reporter.paint.styled("${counts.excused} excused by judgehints", .Dim)) }
     "${std.text.join(parts, ", ")}\n"
 }
 
@@ -207,7 +207,7 @@ priv fn Reporter.summary(reporter: Reporter, verdicts: [Verdict], file_count: u6
 priv fn by_path(verdicts: [Verdict]) -> Vec<Vec<u64>> {
     let groups: Vec<Vec<u64>> = []
     let group_of: std.Map<str, u64> = std.Map.new()
-    for i in 0..verdicts.len {
+    for i in 0..verdicts.len() {
         if verdicts[i].status == .Pass { continue }
         // Consecutive verdicts usually share a path.
         let last = groups.len()
@@ -240,7 +240,7 @@ priv fn Reporter.text(reporter: Reporter, mut out: std.io.StdoutWriter, verdicts
         }
     }
     for group in groups {
-        out.write_str("${reporter.paint.call(clean(verdicts[group[0]].path), .Bold)}\n")?
+        out.write_str("${reporter.paint.styled(clean(verdicts[group[0]].path), .Bold)}\n")?
         for i in group { out.write_str(reporter.line(verdicts[i], width, places))? }
     }
     if !groups.is_empty() { out.write_str("\n")? }
@@ -278,7 +278,7 @@ priv fn Reporter.annotation(reporter: Reporter, verdict: Verdict) -> Option<str>
 
 /// Appends the run's findings as SARIF results.
 priv fn Reporter.push_sarif_results(reporter: Reporter, mut out: std.bytes.Bytes, verdicts: [Verdict], shown: [u64]) {
-    for i in 0..shown.len {
+    for i in 0..shown.len() {
         let verdict = verdicts[shown[i]]
         let rule = reporter.rules[verdict.rule]
         let level = if verdict.status == .Uncertain { "note" } else if rule.is_error() { "error" } else { "warning" }
@@ -298,13 +298,13 @@ priv fn Reporter.push_sarif_results(reporter: Reporter, mut out: std.bytes.Bytes
             out.push_str("{}")
         }
         out.push_str("\n              }\n            }\n          ]\n        }")
-        out.push_str(if i + 1 < shown.len { ",\n" } else { "\n" })
+        out.push_str(if i + 1 < shown.len() { ",\n" } else { "\n" })
     }
 }
 
 /// The run's findings as SARIF, for code scanning.
 priv fn Reporter.sarif(reporter: Reporter, verdicts: [Verdict]) -> std.bytes.Bytes {
-    let shown: Vec<u64> = [i for i in 0..verdicts.len if verdicts[i].status == .Violation || verdicts[i].status == .Uncertain]
+    let shown: Vec<u64> = [i for i in 0..verdicts.len() if verdicts[i].status == .Violation || verdicts[i].status == .Uncertain]
     let rules: Vec<RuleId> = []
     for i in shown {
         if !rules.contains(verdicts[i].rule) { rules.push(verdicts[i].rule) }
@@ -348,7 +348,7 @@ pub fn Reporter.check(reporter: Reporter, mut out: std.io.StdoutWriter, verdicts
                 push_json_string(mut text, config.models[i].label())
             }
             text.push_str(if config.models.is_empty() { "],\n" } else { "\n  ],\n" })
-            let counts = Tally.of(verdicts)
+            let counts = Tally.from_verdicts(verdicts)
             text.push_str("  \"files\": $file_count,\n  \"summary\": {\n    \"violation\": ${counts.violation},\n    \"uncertain\": ${counts.uncertain},\n")
             text.push_str("    \"pass\": ${counts.pass},\n    \"skipped\": ${counts.skipped},\n    \"refused\": ${counts.refused},\n")
             text.push_str("    \"excused\": ${counts.excused}\n  },\n")
@@ -361,8 +361,8 @@ pub fn Reporter.check(reporter: Reporter, mut out: std.io.StdoutWriter, verdicts
 /// The examples of one rule after another, in the order rules first appear.
 priv fn by_rule(examples: [Verdict]) -> Vec<Vec<u64>> {
     let groups: Vec<Vec<u64>> = []
-    for i in 0..examples.len {
-        let found = groups.find_index(|group| examples[group[0]].rule == examples[i].rule) ?? groups.len()
+    for i in 0..examples.len() {
+        let found = groups.find_index { group => examples[group[0]].rule == examples[i].rule } ?? groups.len()
         if found == groups.len() { groups.push([]) }
         groups[found].push(i)
     }
@@ -380,19 +380,19 @@ priv fn Reporter.fixtures_text(reporter: Reporter, mut out: std.io.StdoutWriter,
         for i in group {
             if examples[i].is_correct() { right += 1 }
         }
-        let tally = reporter.paint.call("$right/${group.len()}", if right == group.len() { .Green } else { .Red })
-        out.write_str("${reporter.paint.call(clean(reporter.rules[examples[group[0]].rule].id), .Bold)}  $tally\n")?
+        let tally = reporter.paint.styled("$right/${group.len()}", if right == group.len() { .Green } else { .Red })
+        out.write_str("${reporter.paint.styled(clean(reporter.rules[examples[group[0]].rule].id), .Bold)}  $tally\n")?
         for i in group {
             let example = examples[i]
-            let mark = if example.is_correct() { reporter.cell("ok", 4, .Green) } else { reporter.paint.call("MISS", .BoldRed) }
+            let mark = if example.is_correct() { reporter.cell("ok", 4, .Green) } else { reporter.paint.styled("MISS", .BoldRed) }
             let expected = reporter.cell(if example.expected is .Some(kind) { kind.name() } else { "" }, 4, .Dim)
-            let path = reporter.paint.call(clean(example.path), .Cyan)
+            let path = reporter.paint.styled(clean(example.path), .Cyan)
             out.write_str("  $mark $expected ${probability_of(example)}  $path\n")?
         }
     }
     if !examples.is_empty() { out.write_str("\n")? }
-    let tone: Style = if correct == examples.len { .BoldGreen } else { .BoldRed }
-    out.write_str("${reporter.paint.call("$correct/${examples.len} examples judged correctly", tone)}\n")?
+    let tone: Style = if correct == examples.len() { .BoldGreen } else { .BoldRed }
+    out.write_str("${reporter.paint.styled("$correct/${examples.len()} examples judged correctly", tone)}\n")?
 }
 
 /// Reports how each rule's examples were judged.
@@ -406,7 +406,7 @@ pub fn Reporter.fixtures(reporter: Reporter, mut out: std.io.StdoutWriter, examp
     }
     if reporter.format != .Json { return reporter.fixtures_text(mut out, examples, correct)? }
     let text = std.bytes.Bytes.new()
-    text.push_str("{\n  \"version\": \"$VERSION\",\n  \"correct\": $correct,\n  \"total\": ${examples.len},\n")
+    text.push_str("{\n  \"version\": \"$VERSION\",\n  \"correct\": $correct,\n  \"total\": ${examples.len()},\n")
     push_usage(mut text, usage)
     reporter.findings(mut out, "examples", examples, mut text)?
 }

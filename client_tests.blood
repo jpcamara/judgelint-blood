@@ -2,7 +2,7 @@
 namespace judgelint
 
 /// The client for the one model `yaml` configures.
-priv fn client_of(yaml: str) -> Client needs { std.sys.Env } fails { ConfigError, AskError } {
+priv fn client_of(yaml: str) -> Client needs { std.sys.Env } fails { Config.Error, Client.Error } {
     let config = Config.parse(.Some("models:\n$yaml"), ".judgelint.yml", .None)?
     Client.new(config.models[0].clone())?
 }
@@ -12,7 +12,7 @@ priv fn unwrapped(body: str) -> str {
 }
 
 /// What making a client for the one model `yaml` configures says is wrong.
-priv fn client_error(yaml: str) -> str needs { std.sys.Env } fails { ConfigError } {
+priv fn client_error(yaml: str) -> str needs { std.sys.Env } fails { Config.Error } {
     let config = Config.parse(.Some("models:\n$yaml"), ".judgelint.yml", .None)?
     let made = try Client.new(config.models[0].clone())
     match made {
@@ -77,7 +77,7 @@ test "preset URLs" {
             let entry = "  - provider: $provider\n"
             if provider == "foundry" { entry.push("    api_base: https://example.services.ai.azure.com\n") }
             if provider == "databricks" { entry.push("    api_base: https://example.cloud.databricks.com\n") }
-            if (Preset.find(provider) ?? Preset { name: "" }).model.is_none() { entry.push("    model: m\n") }
+            if (Preset.get(provider) ?? Preset { name: "" }).model.is_none() { entry.push("    model: m\n") }
             assert client_of(entry)?.url()? == url
         }
     }

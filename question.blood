@@ -22,12 +22,12 @@ priv const NOT_EXCUSED: str = "No judgehint comment is about this rule. Any judg
 /// A place in the list of every question a run asks.
 @derive(Copy, Eq, std.arena.Ordinal)
 pub struct QuestionId {
-    index: u32
+    priv raw: u32
 }
 
 /// What a question is for.
 @derive(Copy, Eq)
-pub enum QuestionKind {
+pub enum Question.Kind {
     Verdict
     Where
     Excuse
@@ -51,7 +51,7 @@ pub enum Form {
 /// One question, as every file that shares it is asked it.
 pub struct Question {
     lines: Lines
-    kind: QuestionKind
+    kind: Question.Kind
     /// The changed lines in the range, or none to ask about all of it.
     changed: Option<Vec<u64>>
     key: str
@@ -66,7 +66,7 @@ pub struct Question {
 /// The lines asked about: "lines 41-80", or the changed ones, as "line 7" or
 /// "lines 3, 7-9".
 priv fn span(lines: Lines, changed: Option<Vec<u64>>) -> str {
-    let Some(touched) = changed else { return "lines ${lines.first}-${lines.last}" }
+    let .Some(touched) = changed else { return "lines ${lines.first}-${lines.last}" }
     if touched.len() == 1 { return "line ${touched[0]}" }
     let runs: Vec<Lines> = []
     for line in touched {
@@ -95,7 +95,7 @@ priv fn question_as_written(rule: Rule, text: str, lines: Lines, changed: Option
 }
 
 /// What the model is told to decide, for each kind of question.
-priv fn instructions_for(rule: Rule, lines: Lines, kind: QuestionKind, changed: Option<Vec<u64>>) -> str {
+priv fn instructions_for(rule: Rule, lines: Lines, kind: Question.Kind, changed: Option<Vec<u64>>) -> str {
     match kind {
         .Excuse => {
             let place = match rule.scope {
@@ -130,7 +130,7 @@ priv fn instructions_for(rule: Rule, lines: Lines, kind: QuestionKind, changed: 
 /// How a question of `kind` is answered. `places` are a where question's
 /// options for a directory, its files as the model sees them; a window's are
 /// its line ids (L12).
-priv fn form_for(rule: Rule, lines: Lines, kind: QuestionKind, move places: Option<Vec<str>>) -> Form {
+priv fn form_for(rule: Rule, lines: Lines, kind: Question.Kind, move places: Option<Vec<str>>) -> Form {
     match kind {
         .Excuse => .YesNo { yes_means: .Some(EXCUSED), no_means: .Some(NOT_EXCUSED) },
         .Where => {
@@ -186,7 +186,7 @@ priv fn question_digest(instructions: str, form: Form) -> str {
 pub fn Question.new(
     rule: Rule,
     lines: Lines,
-    kind: QuestionKind,
+    kind: Question.Kind,
     move places: Option<Vec<str>>,
     move changed: Option<Vec<u64>>,
 ) -> Question {

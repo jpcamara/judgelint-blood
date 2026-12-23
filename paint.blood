@@ -43,7 +43,7 @@ priv fn env_is_set(name: str) -> bool needs { std.sys.Env } {
 }
 
 /// The paint for a stream that is or isn't a terminal.
-pub fn Paint.for_stream(tty: bool) -> Paint needs { std.sys.Env } {
+pub fn Paint.from_tty(tty: bool) -> Paint needs { std.sys.Env } {
     if env_is_set("NO_COLOR") || std.sys.Env.var("TERM") == .Some("dumb") {
         return Paint { on: false }
     }
@@ -54,7 +54,7 @@ pub fn Paint.for_stream(tty: bool) -> Paint needs { std.sys.Env } {
 }
 
 /// `text` in `style`, or as it is when colors are off.
-pub fn Paint.call(paint: Paint, text: str, style: Style) -> str {
+pub fn Paint.styled(paint: Paint, text: str, style: Style) -> str {
     if paint.on { "\x1b[${style.code()}m$text\x1b[0m" } else { text.clone() }
 }
 

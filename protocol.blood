@@ -170,7 +170,7 @@ pub fn Answers.push(mut answers: Answers, values: Option<[f64]>) {
 
 /// Answers question `at` with `values`.
 pub fn Answers.set(mut answers: Answers, at: u64, values: [f64]) {
-    answers.spans[at] = .Some(Span { at: answers.values.len().to_u32(), count: values.len.to_u32() })
+    answers.spans[at] = .Some(Span { at: answers.values.len().to_u32(), count: values.len().to_u32() })
     for value in values { answers.values.push(value) }
 }
 
@@ -200,8 +200,8 @@ pub fn Question.is_answered_by(question: Question, values: [f64]) -> bool {
         if probability(value).is_none() { return false }
     }
     match question.form {
-        .YesNo { .. } => values.len == 1,
-        .Choice { options } => values.len == options.len() && adds_up(values),
+        .YesNo { .. } => values.len() == 1,
+        .Choice { options } => values.len() == options.len() && adds_up(values),
     }
 }
 
@@ -281,16 +281,16 @@ priv fn set_yes(mut into: Answers, at: u64, answer: Option<std.json.Cursor>, fie
 /// first value under a name is the one that counts. None when a value
 /// isn't a probability.
 priv fn keyed_probabilities(probabilities: std.json.Cursor, options: [ChoiceOption]) -> Option<Vec<f64>> {
-    let values: Vec<f64> = Vec.filled(options.len, 0.0)
-    let given: Vec<bool> = Vec.filled(options.len, false)
+    let values: Vec<f64> = Vec.filled(options.len(), 0.0)
+    let given: Vec<bool> = Vec.filled(options.len(), false)
     // Answers mostly come in the order asked, so the option after the last is tried first.
     let next: u64 = 0
     let fields = probabilities
     while (fields.next_field() ?? .None) is .Some(field) {
-        let at = if next < options.len && field.key_eq(options[next].name) {
+        let at = if next < options.len() && field.key_eq(options[next].name) {
             next
         } else {
-            options.find_index(|option| field.key_eq(option.name)) ?? continue
+            options.find_index { option => field.key_eq(option.name) } ?? continue
         }
         next = at + 1
         if given[at] { continue }
@@ -305,7 +305,7 @@ priv fn keyed_probabilities(probabilities: std.json.Cursor, options: [ChoiceOpti
 /// entry for a value is the one that counts. None when one isn't a
 /// probability.
 priv fn listed_probabilities(probabilities: std.json.Cursor, options: [ChoiceOption]) -> Option<Vec<f64>> {
-    let values = Vec.with_capacity<f64>(options.len)
+    let values = Vec.with_capacity<f64>(options.len())
     for option in options {
         let found: Option<f64> = .Some(0.0)
         let entries = probabilities
@@ -369,19 +369,19 @@ priv struct Unread {
 priv fn read_keyed(answers: std.json.Cursor, questions: std.arena.Arena<QuestionId, Question>, asked: [QuestionId], mut into: Answers)
     fails { BadAnswer }
 {
-    let seen: Vec<bool> = Vec.filled(asked.len, false)
+    let seen: Vec<bool> = Vec.filled(asked.len(), false)
     let unread: Option<Unread> = .None
     let fields = answers
     while (fields.next_field() ?? .None) is .Some(field) {
-        let at = asked.find_index(|id| field.key_eq(questions[id].key)) ?? continue
+        let at = asked.find_index { id => field.key_eq(questions[id].key) } ?? continue
         if seen[at] { continue }
         seen[at] = true
         let read = try set_answer(mut into, at, .SystemOne, .Some(field.value), questions[asked[at]])
         if read is .Err(bad) && !(unread is .Some(earlier) && earlier.at < at) { unread = .Some(Unread { at, bad }) }
     }
-    let missing = seen.find_index(|found| !found) ?? asked.len
+    let missing = seen.find_index { found => !found } ?? asked.len()
     if unread is .Some(first) && first.at < missing { fail first.bad }
-    if missing < asked.len { set_answer(mut into, missing, .SystemOne, .None, questions[asked[missing]])? }
+    if missing < asked.len() { set_answer(mut into, missing, .SystemOne, .None, questions[asked[missing]])? }
 }
 
 /// The name a Decisions answer carries, or none.
@@ -421,7 +421,7 @@ priv fn decision_for(answers: std.json.Cursor, question: Question, mut taken: u6
 pub fn Protocol.read_answers(
     protocol: Protocol, data: [u8], questions: std.arena.Arena<QuestionId, Question>, asked: [QuestionId], mut into: Answers,
 ) fails { BadAnswer } {
-    into.reset(asked.len)
+    into.reset(asked.len())
     let root: Option<std.json.Cursor> = .Some(std.json.Cursor.new(data))
     let wanted: std.json.Kind = match protocol {
         .SystemOne => .Object,
@@ -432,7 +432,7 @@ pub fn Protocol.read_answers(
     if kind != .Some(wanted) { fail .NoAnswers { shown: shown(root) } }
     if protocol == .SystemOne { return read_keyed(answers, questions, asked, mut into)? }
     let taken: u64 = 0
-    for at in 0..asked.len {
+    for at in 0..asked.len() {
         let question = questions[asked[at]]
         set_answer(mut into, at, protocol, decision_for(answers, question, mut taken), question)?
     }

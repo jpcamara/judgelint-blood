@@ -35,19 +35,24 @@ priv fn usage_number(response: [u8], name: str) -> Option<f64> {
     found?
 }
 
+/// What `tokens` input tokens cost at a price per million.
+pub fn cost_of(tokens: u64, price_per_million: f64) -> f64 {
+    tokens.to_f64() * price_per_million / 1_000_000.0
+}
+
 /// Counts an answered request. OpenRouter reports each request's cost; for
 /// the rest it's tokens times the model's price. A request with neither
 /// makes the run's cost unknown. `response` is JSON known to be an object.
 pub fn Usage.record(mut usage: Usage, response: [u8], price_per_million: Option<f64>) {
     let reported = usage_number(response, "input_tokens") ?? 0.0
     // A count below zero, or that isn't a number, is none; one past what fits is the most that does.
-    let tokens = if reported >= 18446744073709551615.0 { std.u64.MAX } else if reported > 0.0 { reported.to_u64() } else { 0 }
+    let tokens = if reported >= std.u64.MAX.to_f64() { std.u64.MAX } else if reported > 0.0 { reported.to_u64() } else { 0 }
     usage.requests += 1
     usage.input_tokens += tokens
     if usage_number(response, "cost") is .Some(cost) {
         usage.cost += cost
     } else if price_per_million is .Some(price) {
-        usage.cost += tokens.to_f64() * price / 1_000_000.0
+        usage.cost += cost_of(tokens, price)
     } else {
         usage.unpriced = true
     }

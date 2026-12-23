@@ -3,7 +3,7 @@ namespace judgelint
 
 test "thresholds and the uncertain band" {
     let rule = test_rule("smell", "")?
-    let id = RuleId { index: 0 }
+    let id = RuleId.of(0)
     assert Verdict.classify(rule, id, "a.rb", 0.75, 0.4).status == .Violation
     assert Verdict.classify(rule, id, "a.rb", 0.5, 0.4).status == .Uncertain
     assert Verdict.classify(rule, id, "a.rb", 0.39, 0.4).status == .Pass
@@ -20,7 +20,7 @@ test "warnings never fail the run" {
 }
 
 test "an excused example isn't a violation" {
-    let id = RuleId { index: 0 }
+    let id = RuleId.of(0)
     assert Verdict { rule: id, path: "a.rb", status: .Excused, expected: .Some(.Pass) }.is_correct()
     assert !Verdict { rule: id, path: "a.rb", status: .Excused, expected: .Some(.Fail) }.is_correct()
     assert !Verdict { rule: id, path: "a.rb", status: .Refused, expected: .Some(.Pass) }.is_correct()

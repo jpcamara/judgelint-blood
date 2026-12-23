@@ -12,7 +12,7 @@ test "a file that changes or goes after planning is not sent" {
             let cache_path = dir.join("cache.bin")?
             let cache = Cache.open(.Some(cache_path.clone()))?
             defer Cache.close(move cache)
-            let project = Project.open(Git.in_dir(dir.path()), .WorkingTree)?
+            let project = Project.open(Git.from_dir(dir.path()), .WorkingTree)?
             defer Project.close(move project)
             let run = Run.new(project, config, rules, models, cache)
             let after: Vec<Option<str>> = [.Some("y\n"), .None]

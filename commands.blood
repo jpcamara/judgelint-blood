@@ -9,15 +9,15 @@ priv const FILE_TASKS: u64 = 4
 
 /// Why a command failed.
 pub enum CommandError {
-    Change { bad: ChangeError }
-    Git { bad: GitError }
-    Project { bad: ProjectError }
-    Config { bad: ConfigError }
-    Rule { bad: RuleError }
+    Change { bad: Changes.Error }
+    Git { bad: Git.Error }
+    Project { bad: Project.Error }
+    Config { bad: Config.Error }
+    Rule { bad: Rule.Error }
     Pattern { bad: BadPattern }
-    Plan { bad: PlanError }
-    Ask { bad: AskError }
-    Cache { bad: CacheError }
+    Plan { bad: Plan.Error }
+    Ask { bad: Client.Error }
+    Cache { bad: Cache.Error }
     Send { bad: SendError }
     Output { cause: std.sys.IoError }
     NoSuchFile { missing: Vec<str> }
@@ -41,7 +41,7 @@ pub fn CommandError.message(error: CommandError) -> str {
         .Ask { bad } => bad.message(),
         .Cache { bad } => bad.message(),
         .Send { bad } => bad.message(),
-        .Output { cause } => "Couldn't write the report: ${cause.kind.message()}",
+        .Output { cause } => cause.kind.message(),
         .NoSuchFile { missing } => "No such file: ${std.text.join(missing, ", ")}",
         .UnknownRules { ids } => "Unknown rules: ${std.text.join(ids, ", ")}",
         .NoExamples { dir } => "No rule has examples yet. Add some under $dir/{pass,fail}/",
@@ -79,15 +79,15 @@ pub struct Session {
 
 /// Says what the run cost, and which models answered.
 pub fn Session.cost_line(session: Session) needs { std.sys.Stdio } {
-    if session.models is .Some(models) { std.sys.Stdio.eprintln(session.err_paint.call("${session.usage.line()}, $models", .Dim)) }
+    if session.models is .Some(models) { std.sys.Stdio.eprintln(session.err_paint.styled("${session.usage.line()}, $models", .Dim)) }
 }
 
 /// The models a run asks, or why it can't. What's wrong waits its turn:
 /// a check reads its files before it says so.
 priv struct Asking {
     priv models: std.arena.Arena<ModelId, Model> = std.arena.Arena.new()
-    priv no_clients: Option<AskError> = .None
-    priv no_labels: Option<AskError> = .None
+    priv no_clients: Option<Client.Error> = .None
+    priv no_labels: Option<Client.Error> = .None
 }
 
 /// A client for each of the config's models, and its cache label.
@@ -114,7 +114,7 @@ priv fn Asking.new(config: Config) -> Asking needs { std.sys.Env } {
 }
 
 /// The cache a run reads, and why it couldn't be opened when it couldn't.
-priv fn open_cache(no_cache: bool) -> (Cache, Option<CacheError>) needs { std.sys.Fs } {
+priv fn open_cache(no_cache: bool) -> (Cache, Option<Cache.Error>) needs { std.sys.Fs } {
     if no_cache { return (Cache.none(), .None) }
     let opened = try Cache.open(.Some(CACHE_FILE))
     match move opened {
@@ -132,7 +132,7 @@ pub fn check_paths(project: Project, rules: std.arena.Arena<RuleId, Rule>, paths
         let found = project.expand_arguments(paths) catch { bad => fail .Pattern { bad } }
         let missing: Vec<str> = [path.clone() for path in found if !project.is_file(path)]
         if !missing.is_empty() { fail .NoSuchFile { missing } }
-        if changes is .Some(changed) { found.retain(|path| changed.get(path).is_some()) }
+        if changes is .Some(changed) { found.retain({ path => changed.get(path).is_some() }) }
         return found
     }
     // Every changed path but a deleted one or a directory, like a
@@ -180,14 +180,14 @@ priv fn check_directories(project: Project, rules: std.arena.Arena<RuleId, Rule>
     directories.dedup()
     if paths.is_empty() { return directories }
     let named: Vec<str> = [directory_name(path) for path in paths]
-    directories.retain(|dir| named.any(|path| path == dir || is_within(path, dir) || is_within(dir, path)))
+    directories.retain { dir => named.any { path => path == dir || is_within(path, dir) || is_within(dir, path) } }
     directories
 }
 
 /// Every model the plan will ask needs its key.
 priv fn check_keys(run: Run, plan: Plan) needs { std.sys.Env } fails { CommandError } {
     for id in run.models.ids() {
-        if plan.requests.any(|request| request.model == id) { run.models[id].client.check_key() catch { bad => fail .Ask { bad } } }
+        if plan.requests.any({ request => request.model == id }) { run.models[id].client.check_key() catch { bad => fail .Ask { bad } } }
     }
 }
 
@@ -251,7 +251,7 @@ pub fn Session.check(mut session: Session, limits: Limits) -> u8
     needs { http.Client, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc }
     fails { CommandError }
 {
-    let git = Git.in_dir(".")
+    let git = Git.from_dir(".")
     let pull_request = limits.extent is .PullRequest
     let base: Option<str> = match limits.extent {
         .Whole => .None,
@@ -261,7 +261,7 @@ pub fn Session.check(mut session: Session, limits: Limits) -> u8
     // A pull request is checked with its base branch's config, so it can't
     // change where its code is sent or which key goes with it.
     let trusted: Option<Commit> = if pull_request && base is .Some(reference) {
-        .Some(Commit.new(git, reference) catch { bad => fail .Git { bad } })
+        .Some(Commit.load(git, reference) catch { bad => fail .Git { bad } })
     } else {
         .None
     }
@@ -285,20 +285,20 @@ pub fn Session.check(mut session: Session, limits: Limits) -> u8
 /// Plans a check, asks what the cache can't answer, and reports.
 priv fn Session.judge(
     mut session: Session, limits: Limits, project: Project, config: Config, rules: std.arena.Arena<RuleId, Rule>,
-    changes: Option<Changes>, cache: Cache, move no_cache: Option<CacheError>,
+    changes: Option<Changes>, cache: Cache, move no_cache: Option<Cache.Error>,
 ) -> u8
     needs { http.Client, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc }
     fails { CommandError }
 {
     let candidates = check_paths(project, rules, limits.paths, changes)?
-    if !rules.values_view().any(|rule| rule.scope == .Directory || !rule.context.is_empty()) { project.release() }
+    if !rules.values_view().any({ rule => rule.scope == .Directory || !rule.context.is_empty() }) { project.clear_tree() }
     let asking = Asking.new(config)
     let run = Run.new(project, config, rules, asking.models, cache)
     let plan = Plan {}
     let listed = limits.paths.is_empty() && changes.is_none()
     plan_candidates(run, mut plan, Candidates { paths: candidates, changes, listed })?
     let directories = check_directories(project, rules, limits.paths)?
-    directories.retain(|dir| !config.ignore.is_match(dir))
+    directories.retain { dir => !config.ignore.is_match(dir) }
     session.models = .Some(config.label())
     if asking.no_clients is .Some(bad) { fail .Ask { bad } }
     if no_cache is .Some(bad) { fail .Cache { bad } }
@@ -306,7 +306,7 @@ priv fn Session.judge(
     planner.plan_directories(run, directories, changes) catch { bad => fail .Plan { bad } }
     let _ = plan.absorb([planner.into_share(candidates.len())])
     if asking.no_labels is .Some(bad) { fail .Ask { bad } }
-    project.release()
+    project.clear_tree()
     session.ask(run, mut plan)?
     let files = plan.files + directories.len()
     let verdicts = plan.into_verdicts()
@@ -322,15 +322,15 @@ priv fn Session.judge(
         std.sys.Stdio.eprintln("judgelint: $unjudged checks of changed files were skipped or refused, so the run fails")
         return 1
     }
-    if verdicts.any(|verdict| verdict.is_failing(rules)) { 1 } else { 0 }
+    if verdicts.any({ verdict => verdict.is_failing(rules) }) { 1 } else { 0 }
 }
 
 /// The rules with these ids, or every rule when none is named.
 priv fn rules_named(move rules: std.arena.Arena<RuleId, Rule>, ids: [str]) -> std.arena.Arena<RuleId, Rule> fails { CommandError } {
     if ids.is_empty() { return rules }
-    let unknown: Vec<str> = [id.clone() for id in ids if !rules.values_view().any(|rule| rule.id == id)]
+    let unknown: Vec<str> = [id.clone() for id in ids if !rules.values_view().any({ rule => rule.id == id })]
     if !unknown.is_empty() { fail .UnknownRules { ids: unknown } }
-    let kept: Vec<Rule> = [rule.clone() for rule in rules.values_view() if ids.any(|id| id == rule.id)]
+    let kept: Vec<Rule> = [rule.clone() for rule in rules.values_view() if ids.any({ id => id == rule.id })]
     std.arena.Arena.from_vec(kept)
 }
 
@@ -339,7 +339,7 @@ pub fn Session.test(mut session: Session, ids: [str]) -> u8
     needs { http.Client, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc }
     fails { CommandError }
 {
-    let project = Project.open(Git.in_dir("."), .WorkingTree) catch { bad => fail .Project { bad } }
+    let project = Project.open(Git.from_dir("."), .WorkingTree) catch { bad => fail .Project { bad } }
     defer Project.close(move project)
     let config = Config.load(project, session.config, session.model, .None) catch { bad => fail .Config { bad } }
     let found = discover(project, config.threshold, config.ignore) catch { bad => fail .Rule { bad } }
@@ -353,7 +353,7 @@ pub fn Session.test(mut session: Session, ids: [str]) -> u8
     let run = Run.new(project, config, rules, asking.models, cache)
     let planner = Planner {}
     let untested = planner.plan_examples(run) catch { bad => fail .Plan { bad } }
-    project.release()
+    project.clear_tree()
     if asking.no_labels is .Some(bad) { fail .Ask { bad } }
     let plan = Plan {}
     let _ = plan.absorb([planner.into_share(0)])
@@ -369,7 +369,7 @@ pub fn Session.test(mut session: Session, ids: [str]) -> u8
     let reporter = Reporter { format: session.format, paint: session.paint, rules }
     reporter.fixtures(mut session.out, examples, session.usage) catch { cause => fail .Output { cause } }
     session.cost_line()
-    if examples.all(|example| example.is_correct()) { 0 } else { 1 }
+    if examples.all({ example => example.is_correct() }) { 0 } else { 1 }
 }
 
 /// `text`, with spaces after it to fill `width` characters.
@@ -383,7 +383,7 @@ pub fn Session.list_rules(mut session: Session) -> u8
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc }
     fails { CommandError }
 {
-    let project = Project.open(Git.in_dir("."), .WorkingTree) catch { bad => fail .Project { bad } }
+    let project = Project.open(Git.from_dir("."), .WorkingTree) catch { bad => fail .Project { bad } }
     defer Project.close(move project)
     let config = Config.load(project, session.config, session.model, .None) catch { bad => fail .Config { bad } }
     let rules = discover(project, config.threshold, config.ignore) catch { bad => fail .Rule { bad } }

@@ -3,7 +3,7 @@ namespace judgelint
 
 /// A rule file's rule, as its frontmatter declares it: "Does this code
 /// smell?" of app/**/*.rb unless `yaml` says otherwise.
-priv fn test_rule(id: str, yaml: str) -> Rule fails { RuleError } {
+priv fn test_rule(id: str, yaml: str) -> Rule fails { Rule.Error } {
     let source = ".judgelint/rules/$id.md"
     let data = Frontmatter.parse(yaml, source)?
     if data.convention.is_none() && data.question.is_none() { data.question = .Some("Does this code smell?") }
@@ -13,12 +13,12 @@ priv fn test_rule(id: str, yaml: str) -> Rule fails { RuleError } {
 }
 
 /// A spec's bullet as a rule, from README.md.
-priv fn test_bullet(convention: str) -> Rule fails { RuleError } {
+priv fn test_bullet(convention: str) -> Rule fails { Rule.Error } {
     Rule.new(Frontmatter { convention: .Some(convention.clone()) }, "README.md", "", 0.7, .None, .None, [])?
 }
 
 /// The rules a file at `path` holding `content` gives.
-priv fn test_spec(path: str, content: str) -> Vec<Rule> fails { RuleError } {
+priv fn test_spec(path: str, content: str) -> Vec<Rule> fails { Rule.Error } {
     parse_spec(path, content, 0.7, path.starts_with(".judgelint/rules/"))?
 }
 
@@ -54,13 +54,13 @@ fn commit_all(root: str) needs { std.sys.Process } {
 /// A config with one model, at an address where nothing answers, for tests
 /// that plan requests without sending them. `limits` are more lines of the
 /// model's entry.
-fn test_config(limits: str) -> Config needs { std.sys.Env } fails { ConfigError } {
+fn test_config(limits: str) -> Config needs { std.sys.Env } fails { Config.Error } {
     let entry = "models:\n  - api_base: http://127.0.0.1:1\n    model: m\n    auth: none\n"
     Config.parse(.Some("$entry$limits"), ".judgelint.yml", .None)?
 }
 
 /// The config's models, ready to ask.
-fn test_models(config: Config) -> std.arena.Arena<ModelId, Model> needs { std.sys.Env } fails { AskError } {
+fn test_models(config: Config) -> std.arena.Arena<ModelId, Model> needs { std.sys.Env } fails { Client.Error } {
     let models: std.arena.Arena<ModelId, Model> = std.arena.Arena.new()
     for endpoint in config.models {
         let client = Client.new(endpoint.clone())?
@@ -80,7 +80,7 @@ struct TestFile {
 /// model limited by `limits` and no cache.
 fn test_plan(limits: str, move rules: Vec<Rule>, files: [TestFile]) -> Plan
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc, std.tasks.Tasks }
-    fails { std.sys.IoError, ConfigError, AskError, CacheError, ProjectError, PlanFailure }
+    fails { std.sys.IoError, Config.Error, Client.Error, Cache.Error, Project.Error, PlanFailure }
 {
     let dir = std.test.TempDir.with_prefix("judgelint")?
     defer std.test.TempDir.close_quiet(move dir)
@@ -90,7 +90,7 @@ fn test_plan(limits: str, move rules: Vec<Rule>, files: [TestFile]) -> Plan
     let models = test_models(config)?
     let cache = Cache.open(.None)?
     defer Cache.close(move cache)
-    let project = Project.open(Git.in_dir(dir.path()), .WorkingTree)?
+    let project = Project.open(Git.from_dir(dir.path()), .WorkingTree)?
     defer Project.close(move project)
     let run = Run.new(project, config, table, models, cache)
     let paths: Vec<str> = [file.path.clone() for file in files]

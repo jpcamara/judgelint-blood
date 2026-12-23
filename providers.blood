@@ -149,7 +149,7 @@ pub fn presets() -> Vec<Preset> {
 }
 
 /// The preset named `name`.
-pub fn Preset.find(name: str) -> Option<Preset> {
+pub fn Preset.get(name: str) -> Option<Preset> {
     for preset in move presets() {
         if preset.name == name { return .Some(preset) }
     }

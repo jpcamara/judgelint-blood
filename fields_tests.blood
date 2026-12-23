@@ -2,24 +2,24 @@
 namespace judgelint
 
 test "a plain scalar reads as null, a boolean, a number or text" {
-    assert Plain.read("") == .Null && Plain.read("~") == .Null && Plain.read("NULL") == .Null
-    assert Plain.read("nULL") == .Text
-    assert Plain.read("yes") == .Flag { on: true } && Plain.read("oN") == .Flag { on: true }
-    assert Plain.read("N") == .Flag { on: false } && Plain.read("FALSE") == .Flag { on: false }
-    assert Plain.read("5") == .Whole { negative: false, size: 5 }
-    assert Plain.read("-0x1F") == .Whole { negative: true, size: 31 }
-    assert Plain.read("1_000") == .Whole { negative: false, size: 1000 }
-    assert Plain.read("0o17") == .Whole { negative: false, size: 15 }
-    assert Plain.read("0B11") == .Whole { negative: false, size: 3 }
-    assert Plain.read("017") == .Number { value: 17.0 }
-    assert Plain.read("5.") == .Number { value: 5.0 } && Plain.read("-.5e-3") == .Number { value: -0.0005 }
-    assert Plain.read("99999999999999999999") == .Number { value: 1e20 }
-    assert Plain.read("-.inf") == .Number { value: std.f64.NEG_INFINITY }
+    assert Plain.parse("") == .Null && Plain.parse("~") == .Null && Plain.parse("NULL") == .Null
+    assert Plain.parse("nULL") == .Text
+    assert Plain.parse("yes") == .Flag { on: true } && Plain.parse("oN") == .Flag { on: true }
+    assert Plain.parse("N") == .Flag { on: false } && Plain.parse("FALSE") == .Flag { on: false }
+    assert Plain.parse("5") == .Whole { negative: false, size: 5 }
+    assert Plain.parse("-0x1F") == .Whole { negative: true, size: 31 }
+    assert Plain.parse("1_000") == .Whole { negative: false, size: 1000 }
+    assert Plain.parse("0o17") == .Whole { negative: false, size: 15 }
+    assert Plain.parse("0B11") == .Whole { negative: false, size: 3 }
+    assert Plain.parse("017") == .Number { value: 17.0 }
+    assert Plain.parse("5.") == .Number { value: 5.0 } && Plain.parse("-.5e-3") == .Number { value: -0.0005 }
+    assert Plain.parse("99999999999999999999") == .Number { value: 1e20 }
+    assert Plain.parse("-.inf") == .Number { value: std.f64.NEG_INFINITY }
 }
 
 test "what only looks like a number is text" {
     for text in ["1__0", "1_", "_1", "0x", "0xG", "0b2", "0o8", "1_000.5", "1e", "1.2.3", "12:30:00", "inf", "nan", "+", ".", "--1"] {
-        assert Plain.read(text) == .Text
+        assert Plain.parse(text) == .Text
     }
 }
 

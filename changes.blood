@@ -18,8 +18,8 @@ pub struct Changes {
 }
 
 /// Why the change couldn't be found.
-pub enum ChangeError {
-    Git { bad: GitError }
+pub enum Changes.Error {
+    Git { bad: Git.Error }
     PathNotUtf8 { shown: str }
     NoBaseBranch
     GhNotRun { cause: std.sys.IoError }
@@ -27,7 +27,7 @@ pub enum ChangeError {
 }
 
 /// What the user is told.
-pub fn ChangeError.message(error: ChangeError) -> str {
+pub fn Changes.Error.message(error: Changes.Error) -> str {
     match error {
         .Git { bad } => bad.message(),
         .PathNotUtf8 { shown } => "$shown changed, and judgelint can only read paths in UTF-8",
@@ -59,7 +59,7 @@ pub fn Changes.paths(changes: Changes) -> Vec<str> {
 }
 
 /// What git prints as text, with a stand-in for bytes that aren't UTF-8.
-priv fn git_text(git: Git, args: [str]) -> str needs { std.sys.Process } fails { ChangeError } {
+priv fn git_text(git: Git, args: [str]) -> str needs { std.sys.Process } fails { Changes.Error } {
     let out = git.output(args) catch { bad => fail .Git { bad } }
     std.text.from_utf8_lossy(out)
 }
@@ -88,7 +88,7 @@ priv fn escape_ascii(bytes: [u8]) -> str {
 /// git's NUL-separated list of paths, which must all be UTF-8: decoded with
 /// a stand-in for the bytes that aren't, a path could name another file, and
 /// the one that changed would go unread.
-pub fn utf8_paths(move out: Vec<u8>) -> str fails { ChangeError } {
+pub fn utf8_paths(move out: Vec<u8>) -> str fails { Changes.Error } {
     if (try std.bytes.validate_utf8(out)) is .Ok(_) { return out.into_str() ?? "" }
     let at = 0
     while at < out.len() {
@@ -100,7 +100,7 @@ pub fn utf8_paths(move out: Vec<u8>) -> str fails { ChangeError } {
 }
 
 /// What git prints for `args`, when every path in it is UTF-8.
-priv fn git_paths(git: Git, args: [str]) -> str needs { std.sys.Process } fails { ChangeError } {
+priv fn git_paths(git: Git, args: [str]) -> str needs { std.sys.Process } fails { Changes.Error } {
     utf8_paths(git.output(args) catch { bad => fail .Git { bad } })?
 }
 
@@ -123,7 +123,7 @@ pub fn Changes.add_names(mut changes: Changes, names: str) {
 /// Every line changed since the merge base with `reference`: in its commits
 /// alone when `committed`, as a pull request is, or with uncommitted work
 /// and new files too.
-pub fn Changes.since(git: Git, reference: str, committed: bool) -> Changes needs { std.sys.Process } fails { ChangeError } {
+pub fn Changes.since(git: Git, reference: str, committed: bool) -> Changes needs { std.sys.Process } fails { Changes.Error } {
     check_ref(reference) catch { bad => fail .Git { bad } }
     let base = git_text(git, ["merge-base", reference.clone(), "HEAD"])?.trim()
     // A move is a deletion and an addition, and the prefixes are set, since
@@ -282,7 +282,7 @@ priv fn github_event_base() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     let event = read?
     let named = member(member(member(.Some(std.json.Cursor.new(event)), "pull_request"), "base"), "ref")?
     let branch: Option<str> = try named.as_str()
-    branch.filter(|b| !b.is_empty())
+    branch.filter { b => !b.is_empty() }
 }
 
 /// The parents a commit names in its header.
@@ -301,7 +301,7 @@ priv fn parents_of(commit: str) -> Vec<str> {
 /// changes without the history; a checkout one commit deep fetches one more.
 /// A merge the pull request committed itself isn't GitHub's: comparing with
 /// its parent would read the config from the pull request.
-priv fn github_merge_parent(git: Git) -> Option<str> needs { std.sys.Env, std.sys.Process } fails { ChangeError } {
+priv fn github_merge_parent(git: Git) -> Option<str> needs { std.sys.Env, std.sys.Process } fails { Changes.Error } {
     let reference = std.sys.Env.var("GITHUB_REF") ?? ""
     let number = (reference.strip_prefix("refs/pull/") ?? "").strip_suffix("/merge") ?? ""
     let is_number = !number.is_empty() && number.skip_bytes(0, std.text.is_ascii_digit) == number.len()
@@ -321,7 +321,7 @@ priv fn github_merge_parent(git: Git) -> Option<str> needs { std.sys.Env, std.sy
 }
 
 /// The base branch of the current branch's pull request, from the gh CLI.
-priv fn gh_base_branch() -> str needs { std.sys.Process } fails { ChangeError } {
+priv fn gh_base_branch() -> str needs { std.sys.Process } fails { Changes.Error } {
     let command = std.sys.command("gh")
     command.args = ["pr", "view", "--json", "baseRefName", "-q", ".baseRefName"]
     let ran = std.sys.run_bytes(command, 0) catch { cause => fail .GhNotRun { cause } }
@@ -334,7 +334,7 @@ priv fn gh_base_branch() -> str needs { std.sys.Process } fails { ChangeError } 
 /// Otherwise it's the base branch, fetched, as origin/<branch>: from
 /// JUDGELINT_BASE_BRANCH, then GitHub Actions, GitLab, Buildkite, Bitbucket,
 /// or Azure Pipelines, then the gh CLI.
-pub fn pr_base(git: Git) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { ChangeError } {
+pub fn pr_base(git: Git) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Changes.Error } {
     let chosen = branch_named("JUDGELINT_BASE_BRANCH")
     if chosen is .None && github_merge_parent(git)? is .Some(parent) { return parent }
     let from_ci = if chosen is .Some(_) { chosen } else { github_event_base() }

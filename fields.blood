@@ -87,7 +87,7 @@ priv fn Fields.refuse_unsafe(fields: Fields, node: yaml.NodeId) fails { BadYaml 
     if fields.doc.kind(node) == .Map {
         let keys = fields.keys(node)
         for i in 0..keys.len() {
-            if keys[..i].any(|earlier| earlier == keys[i]) { fail .DuplicateKey { path: fields.path.clone(), key: keys[i].clone() } }
+            if keys[..i].any({ earlier => earlier == keys[i] }) { fail .DuplicateKey { path: fields.path.clone(), key: keys[i].clone() } }
         }
     }
     for child in fields.children(node) { fields.refuse_unsafe(child)? }
@@ -199,7 +199,7 @@ pub fn Fields.mapping(fields: Fields, map: Option<yaml.NodeId>, key: str) -> Opt
 /// Whether the value at `node` can be sent as JSON: no number in it is
 /// infinite or not a number.
 pub fn Fields.is_json(fields: Fields, node: yaml.NodeId) -> bool {
-    if fields.doc.kind(node) != .Scalar { return fields.children(node).all(|child| fields.is_json(child)) }
+    if fields.doc.kind(node) != .Scalar { return fields.children(node).all({ child => fields.is_json(child) }) }
     !(fields.plain(node) is .Number { value } && !value.is_finite())
 }
 
@@ -227,10 +227,10 @@ pub enum Plain {
 }
 
 /// What `text` is when it's written without quotes.
-pub fn Plain.read(text: str) -> Plain {
+pub fn Plain.parse(text: str) -> Plain {
     if text.is_empty() || text == "~" || text == "null" || text == "Null" || text == "NULL" { return .Null }
-    if ["y", "yes", "on", "true"].any(|word| std.text.eq_ignore_ascii_case(word, text)) { return .Flag { on: true } }
-    if ["n", "no", "off", "false"].any(|word| std.text.eq_ignore_ascii_case(word, text)) { return .Flag { on: false } }
+    if ["y", "yes", "on", "true"].any({ word => std.text.eq_ignore_ascii_case(word, text) }) { return .Flag { on: true } }
+    if ["n", "no", "off", "false"].any({ word => std.text.eq_ignore_ascii_case(word, text) }) { return .Flag { on: false } }
     let negative = text.starts_with("-")
     let digits = if negative || text.starts_with("+") { text[1..] } else { text }
     if whole_of(digits) is .Some(size) && (!negative || size <= 1 << 63) { return .Whole { negative, size } }
@@ -241,15 +241,15 @@ pub fn Plain.read(text: str) -> Plain {
 /// most, or as `.inf` or `.nan`. One too large to hold isn't a number.
 priv fn decimal_of(text: str) -> Option<f64> {
     let digits = if text.starts_with("-") || text.starts_with("+") { text[1..] } else { text }
-    if [".inf", ".Inf", ".INF"].any(|word| word == digits) {
+    if [".inf", ".Inf", ".INF"].any({ word => word == digits }) {
         return .Some(if text.starts_with("-") { std.f64.NEG_INFINITY } else { std.f64.INFINITY })
     }
-    if [".nan", ".NaN", ".NAN"].any(|word| word == text) { return .Some(std.f64.NAN) }
+    if [".nan", ".NaN", ".NAN"].any({ word => word == text }) { return .Some(std.f64.NAN) }
     // `parse_f64` also takes the words inf and nan, which are text here.
     let first: [u8] = digits
     if first.is_empty() || !(std.text.is_ascii_digit(first[0]) || first[0] == '.') { return .None }
     let value: Option<f64> = try std.num.parse_f64(text)
-    value.filter(|value| value.is_finite())
+    value.filter { value => value.is_finite() }
 }
 
 /// The whole number `digits` writes, without a sign: decimal, or hex, octal
@@ -257,7 +257,7 @@ priv fn decimal_of(text: str) -> Option<f64> {
 /// decimal with a leading zero isn't one, nor is one past `u64`.
 priv fn whole_of(digits: str) -> Option<u64> {
     let bytes: [u8] = digits
-    let radix: u8 = if bytes.len < 2 || bytes[0] != '0' {
+    let radix: u8 = if bytes.len() < 2 || bytes[0] != '0' {
         10
     } else {
         match bytes[1] {
@@ -296,12 +296,12 @@ priv fn Plain.to_f64(plain: Plain) -> Option<f64> {
 /// What the scalar at `node` is: text when it's quoted, and otherwise what
 /// its words read as.
 priv fn Fields.plain(fields: Fields, node: yaml.NodeId) -> Plain {
-    if fields.is_plain(node) { Plain.read(fields.doc.as_str(node) ?? "") } else { .Text }
+    if fields.is_contained(node) { Plain.parse(fields.doc.as_str(node) ?? "") } else { .Text }
 }
 
 /// Whether `node` is a scalar written without quotes, which YAML reads as a
 /// number, a boolean or null when it looks like one.
-pub fn Fields.is_plain(fields: Fields, node: yaml.NodeId) -> bool {
+pub fn Fields.is_contained(fields: Fields, node: yaml.NodeId) -> bool {
     fields.doc.kind(node) == .Scalar && fields.doc.scalar_style(node) == .Plain
 }
 

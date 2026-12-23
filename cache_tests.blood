@@ -4,7 +4,7 @@ namespace judgelint
 priv const TEST_CACHE: str = "/project/.judgelint/cache.bin"
 
 /// What a newly opened cache at `path` holds under `key`.
-priv fn saved(path: str, key: [u8]) -> Option<Vec<f64>> needs { std.sys.Fs } fails { CacheError } {
+priv fn saved(path: str, key: [u8]) -> Option<Vec<f64>> needs { std.sys.Fs } fails { Cache.Error } {
     let cache = Cache.open(.Some(path.clone()))?
     defer Cache.close(move cache)
     let values: Vec<f64> = []
@@ -12,11 +12,11 @@ priv fn saved(path: str, key: [u8]) -> Option<Vec<f64>> needs { std.sys.Fs } fai
 }
 
 /// Puts `values` under `key` in the cache at `path`, in a run of its own.
-priv fn save(path: str, key: [u8], values: [f64]) needs { std.sys.Fs } fails { CacheError } {
+priv fn save(path: str, key: [u8], values: [f64]) needs { std.sys.Fs } fails { Cache.Error } {
     let cache = Cache.open(.Some(path.clone()))?
     let added = Cache.Additions {}
     defer Cache.close(move cache)
-    cache.put(mut added, key, values)?
+    cache.insert(mut added, key, values)?
     cache.flush(mut added)?
 }
 
@@ -35,8 +35,8 @@ test "stores, reads and replaces" {
             let cache = Cache.open(.Some(TEST_CACHE))?
             let added = Cache.Additions {}
             defer Cache.close(move cache)
-            cache.put(mut added, a, [0.9])?
-            cache.put(mut added, b, [0.1, 0.2, 0.7])?
+            cache.insert(mut added, a, [0.9])?
+            cache.insert(mut added, b, [0.1, 0.2, 0.7])?
             cache.flush(mut added)?
         }
         assert saved(TEST_CACHE, a)? == .Some([0.9])
@@ -83,13 +83,13 @@ test "runs that share a cache keep each other's answers" {
             let second = Cache.open(.Some(TEST_CACHE))?
             let second_added = Cache.Additions {}
             defer Cache.close(move second)
-            first.put(mut first_added, a, [0.1])?
+            first.insert(mut first_added, a, [0.1])?
             first.flush(mut first_added)?
-            second.put(mut second_added, b, [0.2])?
+            second.insert(mut second_added, b, [0.2])?
             second.flush(mut second_added)?
             let third = Cache.open(.Some(TEST_CACHE))?
             defer Cache.close(move third)
-            first.put(mut first_added, c, [0.3])?
+            first.insert(mut first_added, c, [0.3])?
             first.flush(mut first_added)?
         }
         assert saved(TEST_CACHE, a)? == .Some([0.1])
@@ -114,7 +114,7 @@ test "misses and keys that start alike" {
             let cache = Cache.open(.Some(TEST_CACHE))?
             let added = Cache.Additions {}
             defer Cache.close(move cache)
-            for last in [1u8, 5, 9] { cache.put(mut added, alike(last), [last.to_f64()])? }
+            for last in [1u8, 5, 9] { cache.insert(mut added, alike(last), [last.to_f64()])? }
             cache.flush(mut added)?
         }
         for last in [1u8, 5, 9] { assert saved(TEST_CACHE, alike(last))? == .Some([last.to_f64()]) }
@@ -132,12 +132,12 @@ test "the latest answer wins across saves" {
             let cache = Cache.open(.Some(TEST_CACHE))?
             let added = Cache.Additions {}
             defer Cache.close(move cache)
-            cache.put(mut added, b, [0.25])?
-            cache.put(mut added, a, [0.5])?
-            cache.put(mut added, b, [0.75])?
+            cache.insert(mut added, b, [0.25])?
+            cache.insert(mut added, a, [0.5])?
+            cache.insert(mut added, b, [0.75])?
             cache.flush(mut added)?
             // A saved cache can take more answers.
-            cache.put(mut added, c, [1.0])?
+            cache.insert(mut added, c, [1.0])?
             cache.flush(mut added)?
         }
         assert saved(TEST_CACHE, a)? == .Some([0.5])
@@ -152,7 +152,7 @@ test "many answers over two runs" {
             let cache = Cache.open(.Some(TEST_CACHE))?
             let added = Cache.Additions {}
             defer Cache.close(move cache)
-            for i in 0..300 { cache.put(mut added, Cache.key("$i", "s", "m"), [i.to_f64()])? }
+            for i in 0..300 { cache.insert(mut added, Cache.key("$i", "s", "m"), [i.to_f64()])? }
             cache.flush(mut added)?
         }
         {
@@ -161,7 +161,7 @@ test "many answers over two runs" {
             let added = Cache.Additions {}
             defer Cache.close(move cache)
             for i in 0..1000 {
-                if i >= 300 || i % 10 == 0 { cache.put(mut added, Cache.key("$i", "s", "m"), [i.to_f64(), 1.0])? }
+                if i >= 300 || i % 10 == 0 { cache.insert(mut added, Cache.key("$i", "s", "m"), [i.to_f64(), 1.0])? }
             }
             cache.flush(mut added)?
         }
@@ -210,7 +210,7 @@ test "without a path nothing is kept" {
         let cache = Cache.open(.None)?
         let added = Cache.Additions {}
         defer Cache.close(move cache)
-        cache.put(mut added, alike(1), [0.5])?
+        cache.insert(mut added, alike(1), [0.5])?
         cache.flush(mut added)?
         let values: Vec<f64> = []
         assert !cache.get_into(mut Cache.Reader {}, alike(1), mut values)?
@@ -226,7 +226,7 @@ test "a cache replaced during the run isn't written to" {
         defer Cache.close(move cache)
         std.sys.Fs.remove(TEST_CACHE)?
         save(TEST_CACHE, alike(2), [0.25])?
-        cache.put(mut added, alike(3), [0.75])?
+        cache.insert(mut added, alike(3), [0.75])?
         let flushed = try cache.flush(mut added)
         assert flushed is .Err(.Changed { .. })
     }
@@ -240,7 +240,7 @@ test "answers are read from the file as it is, a block at a time" {
             let cache = Cache.open(.Some(TEST_CACHE))?
             let added = Cache.Additions {}
             defer Cache.close(move cache)
-            for i in 0..20 { cache.put(mut added, Cache.key("$i", "s", "m"), long)? }
+            for i in 0..20 { cache.insert(mut added, Cache.key("$i", "s", "m"), long)? }
             cache.flush(mut added)?
         }
         let cache = Cache.open(.Some(TEST_CACHE))?
@@ -278,10 +278,10 @@ test "a run that saves twice keeps both, and what another run saved between" {
         let cache = Cache.open(.Some(TEST_CACHE))?
         defer Cache.close(move cache)
         let added = Cache.Additions {}
-        cache.put(mut added, alike(1), [0.1])?
+        cache.insert(mut added, alike(1), [0.1])?
         cache.flush(mut added)?
         save(TEST_CACHE, alike(2), [0.2])?
-        cache.put(mut added, alike(3), [0.3])?
+        cache.insert(mut added, alike(3), [0.3])?
         cache.flush(mut added)?
         assert saved(TEST_CACHE, alike(1))? == .Some([0.1])
         assert saved(TEST_CACHE, alike(2))? == .Some([0.2])
@@ -294,14 +294,14 @@ test "a cache cut short between a run's saves isn't written to" {
         let cache = Cache.open(.Some(TEST_CACHE))?
         defer Cache.close(move cache)
         let added = Cache.Additions {}
-        cache.put(mut added, alike(1), [0.1])?
+        cache.insert(mut added, alike(1), [0.1])?
         cache.flush(mut added)?
         {
             let file = std.sys.Fs.open(TEST_CACHE, .ReadWrite)?
             defer std.sys.Fs.close_quiet(move file)
             std.sys.Fs.truncate(file, 20)?
         }
-        cache.put(mut added, alike(2), [0.2])?
+        cache.insert(mut added, alike(2), [0.2])?
         let flushed = try cache.flush(mut added)
         assert flushed is .Err(.Changed { .. })
     }

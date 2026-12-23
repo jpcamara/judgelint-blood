@@ -15,22 +15,22 @@ test "control characters and workflow commands are escaped" {
 
 test "colors follow the stream unless the environment says otherwise" {
     provide { std.sys.Env.Test } {
-        assert Paint.for_stream(true).on
-        assert !Paint.for_stream(false).on
+        assert Paint.from_tty(true).on
+        assert !Paint.from_tty(false).on
         std.sys.Env.Test.set("FORCE_COLOR", "1")
-        assert Paint.for_stream(false).on
+        assert Paint.from_tty(false).on
         std.sys.Env.Test.set("FORCE_COLOR", "0")
-        assert !Paint.for_stream(false).on
+        assert !Paint.from_tty(false).on
         std.sys.Env.Test.set("FORCE_COLOR", "1")
         std.sys.Env.Test.set("TERM", "dumb")
-        assert !Paint.for_stream(true).on
+        assert !Paint.from_tty(true).on
         std.sys.Env.Test.unset("TERM")
         std.sys.Env.Test.set("NO_COLOR", "1")
-        assert !Paint.for_stream(true).on
+        assert !Paint.from_tty(true).on
     }
 }
 
 test "paint wraps text in its style only when it is on" {
-    assert Paint { on: true }.call("x", .BoldRed) == "\x1b[1;31mx\x1b[0m"
-    assert Paint { on: false }.call("x", .BoldRed) == "x"
+    assert Paint { on: true }.styled("x", .BoldRed) == "\x1b[1;31mx\x1b[0m"
+    assert Paint { on: false }.styled("x", .BoldRed) == "x"
 }

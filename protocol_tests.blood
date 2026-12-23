@@ -1,7 +1,7 @@
 /// Tests for the two request shapes and how their answers are read.
 namespace judgelint
 
-priv fn asked_about(id: str, yaml: str, first: u64, last: u64) -> Question fails { RuleError } {
+priv fn asked_about(id: str, yaml: str, first: u64, last: u64) -> Question fails { Rule.Error } {
     Question.new(test_rule(id, yaml)?, Lines { first, last }, .Verdict, .None, .None)
 }
 
@@ -19,7 +19,7 @@ priv fn read_yes(protocol: Protocol, data: str, questions: [Question]) -> Vec<Op
     let table: std.arena.Arena<QuestionId, Question> = std.arena.Arena.from_vec(questions.to_vec())
     protocol.read_answers(data, table, table.ids(), mut answers)?
     let firsts: Vec<Option<f64>> = []
-    for i in 0..questions.len {
+    for i in 0..questions.len() {
         firsts.push(if answers.get(i) is .Some(values) { .Some(values[0]) } else { .None })
     }
     firsts
@@ -134,10 +134,10 @@ test "a choice must add up to one" {
     let data = "{\"answers\": {\"smell.1-40\": {\"type\": \"choice\", \"probabilities\": {\"breaks\": 0.25, \"follows\": 0.75}}}}"
     let answers = Answers {}
     let table: std.arena.Arena<QuestionId, Question> = std.arena.Arena.from_vec([smell.clone()])
-    Protocol.SystemOne.read_answers(data, table, [QuestionId { index: 0 }], mut answers)?
+    Protocol.SystemOne.read_answers(data, table, [QuestionId.of(0)], mut answers)?
     assert answers.get(0) == .Some([0.25, 0.75, 0.0])
     let listed = "{\"answers\": [{\"type\": \"choice\", \"probabilities\": [{\"value\": \"follows\", \"probability\": 1}]}]}"
-    Protocol.Decisions.read_answers(listed, table, [QuestionId { index: 0 }], mut answers)?
+    Protocol.Decisions.read_answers(listed, table, [QuestionId.of(0)], mut answers)?
     assert answers.get(0) == .Some([0.0, 1.0, 0.0])
     let none = try read_yes(.SystemOne, "{\"answers\": {\"smell.1-40\": {\"type\": \"choice\"}}}", [smell.clone()])
     assert none is .Err(.NoChoice { .. })

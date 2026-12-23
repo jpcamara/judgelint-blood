@@ -5,7 +5,7 @@
 namespace judgelint
 
 /// A git command that didn't give what was asked of it.
-pub enum GitError {
+pub enum Git.Error {
     NotRun { cause: std.sys.IoError }
     Failed { command: str, said: str }
     NoListing { cause: std.sys.IoError }
@@ -14,7 +14,7 @@ pub enum GitError {
 }
 
 /// What the user is told.
-pub fn GitError.message(error: GitError) -> str {
+pub fn Git.Error.message(error: Git.Error) -> str {
     match error {
         .NotRun { cause } => "Couldn't run git: ${cause.kind.message()}",
         .Failed { command, said } => "git $command failed: $said",
@@ -32,7 +32,7 @@ pub struct Git {
 }
 
 /// git in `dir`.
-pub fn Git.in_dir(dir: str) -> Git needs { std.sys.Env } {
+pub fn Git.from_dir(dir: str) -> Git needs { std.sys.Env } {
     let env: Vec<str> = ["LC_ALL=C"]
     for (name, value) in std.sys.Env.vars() {
         if name != "LC_ALL" { env.push("$name=$value") }
@@ -63,7 +63,7 @@ pub fn first_line(stderr: [u8]) -> str {
 }
 
 /// What git prints, or an error with the first line of what it said went wrong.
-pub fn Git.output(git: Git, args: [str]) -> Vec<u8> needs { std.sys.Process } fails { GitError } {
+pub fn Git.output(git: Git, args: [str]) -> Vec<u8> needs { std.sys.Process } fails { Git.Error } {
     let ran = git.run(args) catch { cause => fail .NotRun { cause } }
     if !succeeded(ran) { fail .Failed { command: args[0].clone(), said: first_line(ran.stderr) } }
     ran.stdout
@@ -104,7 +104,7 @@ priv fn sorted_paths(list: [u8]) -> Vec<str> {
 /// In a git repository, the files git tracks, and those it would add when
 /// `untracked`. None outside a repository. Any other failure is an error,
 /// since without the list an ignored file could be sent.
-pub fn Git.files(git: Git, untracked: bool) -> Option<Vec<str>> needs { std.sys.Process, std.sys.Fs } fails { GitError } {
+pub fn Git.files(git: Git, untracked: bool) -> Option<Vec<str>> needs { std.sys.Process, std.sys.Fs } fails { Git.Error } {
     let args: Vec<str> = ["ls-files", "-z", "--cached"]
     if untracked {
         args.push("--others")
@@ -132,7 +132,7 @@ priv fn is_ref_byte(b: u8) -> bool {
 
 /// Fails unless `reference` is a branch, tag, or commit (HEAD~1 too), and
 /// nothing git could read as an option or a range.
-pub fn check_ref(reference: str) fails { GitError } {
+pub fn check_ref(reference: str) fails { Git.Error } {
     let named = !reference.is_empty() && std.text.is_ascii_alnum(reference.byte(0))
     if !named || reference.skip_bytes(0, is_ref_byte) != reference.len() || reference.contains("..") {
         fail .BadRef { reference: reference.clone() }
@@ -151,7 +151,7 @@ pub struct Commit {
 }
 
 /// The commit `reference` names, as git in its directory sees it.
-pub fn Commit.new(git: Git, reference: str) -> Commit needs { std.sys.Process } fails { GitError } {
+pub fn Commit.load(git: Git, reference: str) -> Commit needs { std.sys.Process } fails { Git.Error } {
     check_ref(reference)?
     let listing = git.output(["ls-tree", "-r", "-z", reference.clone()])?
     let files: Vec<str> = []
@@ -167,13 +167,13 @@ pub fn Commit.new(git: Git, reference: str) -> Commit needs { std.sys.Process } 
 }
 
 /// Whether the commit has a regular file at `path`.
-priv fn Commit.has(commit: Commit, path: str) -> bool {
+priv fn Commit.contains(commit: Commit, path: str) -> bool {
     (try commit.files.binary_search(path)) is .Ok(_)
 }
 
 /// A file's size at the commit, or none when it has no such file.
-pub fn Commit.size(commit: Commit, path: str) -> Option<u64> needs { std.sys.Process } fails { GitError } {
-    if !commit.has(path) { return .None }
+pub fn Commit.size(commit: Commit, path: str) -> Option<u64> needs { std.sys.Process } fails { Git.Error } {
+    if !commit.contains(path) { return .None }
     let printed = commit.git.output(["cat-file", "-s", "${commit.reference}:./$path"])?
     let size = std.num.parse_u64(std.text.from_utf8_lossy(printed).trim())
         ?? fail .Failed { command: "cat-file", said: "it gave no size for $path" }
@@ -181,8 +181,8 @@ pub fn Commit.size(commit: Commit, path: str) -> Option<u64> needs { std.sys.Pro
 }
 
 /// A file's contents at the commit, or none when it has no such file.
-pub fn Commit.read(commit: Commit, path: str) -> Option<Vec<u8>> needs { std.sys.Process } fails { GitError } {
+pub fn Commit.read(commit: Commit, path: str) -> Option<Vec<u8>> needs { std.sys.Process } fails { Git.Error } {
     let inside = path.strip_prefix("./") ?? path.clone()
-    if !commit.has(inside) { return .None }
+    if !commit.contains(inside) { return .None }
     .Some(commit.git.output(["cat-file", "blob", "${commit.reference}:./$inside"])?)
 }

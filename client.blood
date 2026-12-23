@@ -7,7 +7,7 @@ pub const RETRY_STATUSES: [u16; 7] = [408, 429, 500, 502, 503, 504, 529]
 pub const MAX_RESPONSE_BYTES: u64 = 4 << 20
 
 /// Why a model can't be asked, or didn't answer.
-pub enum AskError {
+pub enum Client.Error {
     NeedsSetting { provider: str, setting: str }
     NeedsModel { provider: str }
     NotUrl { shown: str }
@@ -23,7 +23,7 @@ pub enum AskError {
 }
 
 /// What the user is told.
-pub fn AskError.message(error: AskError) -> str {
+pub fn Client.Error.message(error: Client.Error) -> str {
     match error {
         .NeedsSetting { provider, setting } => "Provider $provider needs $setting in .judgelint.yml",
         .NeedsModel { provider } => "Provider $provider needs a model in .judgelint.yml",
@@ -42,7 +42,7 @@ pub fn AskError.message(error: AskError) -> str {
 
 /// Code and keys go over https, except to this machine. `shown` is the URL
 /// as configured, for the error.
-priv fn refuse_plain_http(url: str, shown: str) fails { AskError } {
+priv fn refuse_plain_http(url: str, shown: str) fails { Client.Error } {
     let parsed = std.url.parse(url) catch { std.Malformed { .. } => fail .NotUrl { shown: shown.clone() } }
     if parsed.scheme.eq_ignore_ascii_case("http") && !is_local(url) { fail .PlainHttp { shown: shown.clone() } }
 }
@@ -57,7 +57,7 @@ pub struct Client {
 }
 
 /// A client for `endpoint`, which must say where its model is and which it is.
-pub fn Client.new(move endpoint: Endpoint) -> Client fails { AskError } {
+pub fn Client.new(move endpoint: Endpoint) -> Client fails { Client.Error } {
     let provider = endpoint.provider.clone()
     let base = endpoint.api_base.clone() ?? ""
     if base.is_empty() {
@@ -83,7 +83,7 @@ pub fn Client.tokens(client: Client, state_len: u64) -> u64 {
 
 /// Fails when the model's key isn't set. Called before the first request, so
 /// a run the cache answers needs no key.
-pub fn Client.check_key(client: Client) needs { std.sys.Env } fails { AskError } {
+pub fn Client.check_key(client: Client) needs { std.sys.Env } fails { Client.Error } {
     let variable = client.endpoint.api_key_env.clone() ?? ""
     if client.endpoint.auth != .None && !variable.is_empty() && client.endpoint.api_key().is_none() {
         fail .NoKey { variable, provider: client.endpoint.provider.clone() }
@@ -105,7 +105,7 @@ pub fn Client.shown_url(client: Client) -> str {
 }
 
 /// Where requests go, with the environment's variables filled in.
-pub fn Client.url(client: Client) -> str needs { std.sys.Env } fails { AskError } {
+pub fn Client.url(client: Client) -> str needs { std.sys.Env } fails { Client.Error } {
     let base = expand_env(client.endpoint.api_base.clone() ?? "") catch { unset => fail .Unset { unset } }
     let written = expand_env(client.endpoint.path) catch { unset => fail .Unset { unset } }
     let path = written.replace("{model}", client.endpoint.model.clone() ?? "")
@@ -115,7 +115,7 @@ pub fn Client.url(client: Client) -> str needs { std.sys.Env } fails { AskError 
 }
 
 /// The endpoint's own headers, with the environment's variables filled in.
-priv fn Client.own_headers(client: Client) -> Vec<ExtraHeader> needs { std.sys.Env } fails { AskError } {
+priv fn Client.own_headers(client: Client) -> Vec<ExtraHeader> needs { std.sys.Env } fails { Client.Error } {
     let headers = Vec.with_capacity<ExtraHeader>(client.endpoint.headers.len())
     for header in client.endpoint.headers {
         let value = expand_env(header.value) catch { unset => fail .Unset { unset } }
@@ -127,7 +127,7 @@ priv fn Client.own_headers(client: Client) -> Vec<ExtraHeader> needs { std.sys.E
 /// What the model's answers are cached under. Asked any way but the preset's,
 /// that includes the address and headers the variables resolve to, the
 /// headers as a digest, so a variable pointing somewhere else asks again.
-pub fn Client.cache_label(client: Client) -> str needs { std.sys.Env } fails { AskError } {
+pub fn Client.cache_label(client: Client) -> str needs { std.sys.Env } fails { Client.Error } {
     if client.endpoint.as_preset { return client.endpoint.cache_label.clone() }
     let pairs = std.bytes.Bytes.new()
     pairs.push_byte('[')
@@ -164,7 +164,7 @@ pub fn Client.key_header(client: Client) -> Option<ExtraHeader> needs { std.sys.
 
 /// Where this client's requests go and the headers they carry: the key,
 /// then the endpoint's own, with the environment's variables filled in.
-pub fn Client.target(client: Client) -> Target needs { std.sys.Env } fails { AskError } {
+pub fn Client.target(client: Client) -> Target needs { std.sys.Env } fails { Client.Error } {
     let label = client.endpoint.label()
     let timeout = http.ClientTimeout {
         connect_ms: TIMEOUT_SECONDS * 1000,
@@ -188,7 +188,7 @@ pub fn Client.target(client: Client) -> Target needs { std.sys.Env } fails { Ask
 }
 
 /// A request carrying `body` to the target.
-pub fn Target.with_body(target: Target, move body: Vec<u8>) -> http.ClientRequest {
+pub fn Target.to_request(target: Target, move body: Vec<u8>) -> http.ClientRequest {
     target.request.clone().with_bytes_body(move body)
 }
 
@@ -231,7 +231,7 @@ pub fn failure_text(failure: http.ClientError) -> str {
 
 /// The start of a response that isn't what was expected.
 pub fn first_bytes(bytes: [u8]) -> str {
-    std.text.from_utf8_lossy(bytes[..std.num.min(bytes.len, 200)])
+    std.text.from_utf8_lossy(bytes[..std.num.min(bytes.len(), 200)])
 }
 
 /// The message in an error's detail: text, a {message} or {msg}, or a list

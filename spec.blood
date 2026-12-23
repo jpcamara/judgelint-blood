@@ -234,7 +234,7 @@ pub fn bullets(body: str, offset: u64) -> Vec<Bullet> {
 }
 
 /// The bullet with its markdown emphasis removed: what the model is asked about.
-pub fn plain(text: str) -> str {
+pub fn unmarked(text: str) -> str {
     let out = ""
     for word in text.replace("**", "").split_whitespace() {
         if !out.is_empty() { out.push(" ") }
@@ -246,7 +246,7 @@ pub fn plain(text: str) -> str {
 /// The bold lead, or the first sentence: what judgelint prints for a finding.
 pub fn lead(text: str) -> str {
     let close = if text.starts_with("**") { text.find_from("**", 3) ?? 0 } else { 0 }
-    let sentence = if close > 0 { text[2..close].clone() } else { plain(text) }
+    let sentence = if close > 0 { text[2..close].clone() } else { unmarked(text) }
     let end = sentence.len()
     for at in 0..sentence.len() {
         let stops = sentence.byte(at) == '.' || sentence.byte(at) == '!' || sentence.byte(at) == '?' || sentence.byte(at) == ':'
@@ -318,7 +318,7 @@ pub fn severity_of(text: str) -> Severity {
 
 /// Whether a README's frontmatter has paths: or a question:. It's read
 /// loosely first, so a README with other tools' keys (title:) isn't an error.
-priv fn is_spec(yaml: str, path: str) -> bool fails { RuleError } {
+priv fn is_spec(yaml: str, path: str) -> bool fails { Rule.Error } {
     let fields = Fields.parse(yaml, path) catch { bad => fail .Yaml { bad } }
     fields.value(fields.root, "paths").is_some() || fields.value(fields.root, "question").is_some()
 }
@@ -327,13 +327,13 @@ priv fn is_spec(yaml: str, path: str) -> bool fails { RuleError } {
 /// says of all of them.
 priv fn bullet_rule(
     move bullet: Bullet, shared: Frontmatter, path: str, id: str, default_threshold: f64, prose: str,
-) -> Rule fails { RuleError } {
+) -> Rule fails { Rule.Error } {
     let data = Frontmatter {
         id: .Some(id.clone()),
-        convention: .Some(plain(bullet.text)),
+        convention: .Some(unmarked(bullet.text)),
         message: .Some(lead(bullet.text)),
-        yes_means: if bullet.violation is .Some(said) { .Some(plain(said)) } else { .None },
-        no_means: if bullet.compliant is .Some(said) { .Some(plain(said)) } else { .None },
+        yes_means: if bullet.violation is .Some(said) { .Some(unmarked(said)) } else { .None },
+        no_means: if bullet.compliant is .Some(said) { .Some(unmarked(said)) } else { .None },
         severity: .Some(shared.severity ?? severity_of(bullet.text)),
         paths: shared.paths.clone(),
         excludes: shared.excludes.clone(),
@@ -349,7 +349,7 @@ priv fn bullet_rule(
 /// `body` in `content`: one for each bullet.
 priv fn spec_rules(
     move data: Frontmatter, path: str, content: str, body: u64, default_threshold: f64, rule_file: bool,
-) -> Vec<Rule> fails { RuleError } {
+) -> Vec<Rule> fails { Rule.Error } {
     if data.paths.is_none() && !rule_file {
         // It governs its own directory, except what isn't code.
         let dir = std.path.parent(path) ?? ""
@@ -374,7 +374,7 @@ priv fn spec_rules(
 
 /// The rules in a rule file, which must have frontmatter, or a spec, from
 /// its contents. A README without paths: in its frontmatter isn't a spec.
-pub fn parse_spec(path: str, content: str, default_threshold: f64, rule_file: bool) -> Vec<Rule> fails { RuleError } {
+pub fn parse_spec(path: str, content: str, default_threshold: f64, rule_file: bool) -> Vec<Rule> fails { Rule.Error } {
     let named_spec = !rule_file && (std.path.file_name(path) ?? "README.md") != "README.md"
     let always = rule_file || named_spec
     let split = split_frontmatter(content)
@@ -401,7 +401,7 @@ pub fn parse_spec(path: str, content: str, default_threshold: f64, rule_file: bo
 /// Every rule: the rule files in .judgelint/rules, then the specs.
 pub fn discover(project: Project, default_threshold: f64, ignore: Patterns) -> std.arena.Arena<RuleId, Rule>
     needs { std.sys.Fs, std.sys.Process, std.os.Libc }
-    fails { RuleError }
+    fails { Rule.Error }
 {
     let spec_files = Patterns.new(SPEC_PATTERNS.to_vec()) catch { bad => fail .Pattern { bad } }
     let rule_paths = project.expand(["$RULES_DIR/*.md"]) catch { bad => fail .Pattern { bad } }

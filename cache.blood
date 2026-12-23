@@ -29,7 +29,7 @@ priv const INDEX_BLOCK: u64 = 256 << 10
 priv const ANSWER_BLOCK: u64 = 16 << 10
 
 /// A cache that can't be read or saved.
-pub enum CacheError {
+pub enum Cache.Error {
     /// A cache that's a link, or in a directory that's one, could write
     /// anywhere it points.
     Link { path: str }
@@ -41,7 +41,7 @@ pub enum CacheError {
 }
 
 /// What the user is told.
-pub fn CacheError.message(error: CacheError) -> str {
+pub fn Cache.Error.message(error: Cache.Error) -> str {
     match error {
         .Link { path } => "$path is a link; judgelint keeps its cache in a plain file and directory",
         .NotCache { path, saving } => {
@@ -143,7 +143,7 @@ priv fn index_store(store: std.os.Fd, length: u64) -> Option<(Vec<Cache.Entry>, 
         index.push(Cache.Entry { head: std.bytes.load_u64_le(reader.block, at - reader.from), at })
         at = next
     }
-    index.sort_by(|a, b| if a.head == b.head { a.at.cmp(b.at) } else { a.head.cmp(b.head) })
+    index.sort_by { a, b => if a.head == b.head { a.at.cmp(b.at) } else { a.head.cmp(b.head) } }
     .Some((index, at))
 }
 
@@ -155,7 +155,7 @@ priv fn is_link(path: str) -> bool needs { std.sys.Fs } {
 
 /// Refuses a cache file that is a link, or whose directory is one: it
 /// could write wherever the link points.
-priv fn refuse_link(path: str) needs { std.sys.Fs } fails { CacheError } {
+priv fn refuse_link(path: str) needs { std.sys.Fs } fails { Cache.Error } {
     if is_link(path) { fail .Link { path: path.clone() } }
     let dir = std.path.parent(path) ?? ""
     if !dir.is_empty() && is_link(dir) { fail .Link { path: dir } }
@@ -172,7 +172,7 @@ pub fn Cache.none() -> Cache {
 }
 
 /// The cache kept at `path`. Without a path, under --no-cache, it keeps nothing.
-pub fn Cache.open(move path: Option<str>) -> Cache needs { std.sys.Fs } fails { CacheError } {
+pub fn Cache.open(move path: Option<str>) -> Cache needs { std.sys.Fs } fails { Cache.Error } {
     let file = path.clone() ?? return Cache.unsaved(.None)
     refuse_link(file)?
     if !(std.sys.Fs.exists(file) ?? false) { return Cache.unsaved(move path) }
@@ -210,7 +210,7 @@ priv fn Cache.Reader.find(mut reader: Cache.Reader, index: [Cache.Entry], store:
     fails { std.sys.IoError }
 {
     let head = std.bytes.load_u64_le(key, 0)
-    let at = std.slice.partition_point(index, |entry| entry.head <= head)
+    let at = std.slice.partition_point(index) { entry => entry.head <= head }
     // Records that start as the key does, the latest first.
     while at > 0 && index[at - 1].head == head {
         at -= 1
@@ -224,7 +224,7 @@ priv fn Cache.Reader.find(mut reader: Cache.Reader, index: [Cache.Entry], store:
 /// `reader`, and says whether there were any.
 pub fn Cache.get_into(cache: Cache, mut reader: Cache.Reader, key: [u8], mut values: Vec<f64>) -> bool
     needs { std.sys.Fs }
-    fails { CacheError }
+    fails { Cache.Error }
 {
     values.clear()
     if cache.path is .Some(path) && cache.store is .Some(store) {
@@ -236,13 +236,13 @@ pub fn Cache.get_into(cache: Cache, mut reader: Cache.Reader, key: [u8], mut val
 
 /// Adds `values` under `key`, to be written out with the next full batch
 /// or at `flush`.
-pub fn Cache.put(cache: Cache, mut added: Cache.Additions, key: [u8], values: [f64])
+pub fn Cache.insert(cache: Cache, mut added: Cache.Additions, key: [u8], values: [f64])
     needs { std.sys.Fs }
-    fails { CacheError }
+    fails { Cache.Error }
 {
     if cache.path.is_none() { return }
     added.records.push_bytes(key)
-    added.records.push_u32_le(values.len.to_u32())
+    added.records.push_u32_le(values.len().to_u32())
     for value in values { added.records.push_u64_le(value.to_bits()) }
     if added.records.len() >= PENDING_BYTES { cache.flush(mut added)? }
 }
@@ -268,7 +268,7 @@ priv fn whole_records_end(file: std.os.Fd, from: u64, length: u64) -> Option<u64
 /// killed run is dropped.
 priv fn Cache.append(cache: Cache, mut added: Cache.Additions, file: std.os.Fd, path: str)
     needs { std.sys.Fs }
-    fails { CacheError }
+    fails { Cache.Error }
 {
     std.sys.Fs.lock(file, .Exclusive) catch { cause => fail .Unsaved { cause } }
     // The file indexed when the run began, or one made since: never another
@@ -301,7 +301,7 @@ priv fn Cache.append(cache: Cache, mut added: Cache.Additions, file: std.os.Fd, 
 }
 
 /// Writes out the answers added so far.
-pub fn Cache.flush(cache: Cache, mut added: Cache.Additions) needs { std.sys.Fs } fails { CacheError } {
+pub fn Cache.flush(cache: Cache, mut added: Cache.Additions) needs { std.sys.Fs } fails { Cache.Error } {
     let path = cache.path.clone() ?? return
     if added.records.is_empty() { return }
     let dir = std.path.parent(path) ?? ""

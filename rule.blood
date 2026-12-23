@@ -58,7 +58,7 @@ pub struct Lines {
 /// A rule's place in the list of rules.
 @derive(Copy, Eq, std.arena.Ordinal)
 pub struct RuleId {
-    index: u32
+    priv raw: u32
 }
 
 /// A Bad or Good code block under a spec's bullet. `judgelint test` judges it
@@ -109,7 +109,7 @@ pub struct Frontmatter {
 }
 
 /// Rules that can't be read from what was written.
-pub enum RuleError {
+pub enum Rule.Error {
     Yaml { bad: BadYaml }
     Pattern { bad: BadPattern }
     NeedsQuestion { source: str }
@@ -121,11 +121,11 @@ pub enum RuleError {
     NoRules
     Collision { first: str, second: str }
     /// A rule file or spec that can't be read.
-    Unread { bad: ProjectError }
+    Unread { bad: Project.Error }
 }
 
 /// What the user is told.
-pub fn RuleError.message(error: RuleError) -> str {
+pub fn Rule.Error.message(error: Rule.Error) -> str {
     match error {
         .Yaml { bad } => bad.message(),
         .Pattern { bad } => bad.message(),
@@ -167,7 +167,7 @@ priv fn scope_of(fields: Fields) -> Option<Scope> fails { BadYaml } {
 /// The failing answer. YAML may read yes and no as booleans.
 priv fn fail_when_of(fields: Fields) -> Option<FailWhen> {
     let node = fields.value(fields.root, "fail_when")?
-    if fields.is_plain(node) && fields.doc.as_bool(node) is .Some(flag) { return .Some(if flag { .Yes } else { .No }) }
+    if fields.is_contained(node) && fields.doc.as_bool(node) is .Some(flag) { return .Some(if flag { .Yes } else { .No }) }
     let word = if fields.doc.kind(node) == .Scalar { fields.doc.as_str(node) ?? "" } else { "" }
     if word == "yes" || word == "no" { return .Some(if word == "yes" { .Yes } else { .No }) }
     let found = std.bytes.Bytes.new()
@@ -202,7 +202,7 @@ priv fn frontmatter_settings(fields: Fields) -> Frontmatter fails { BadYaml } {
 }
 
 /// The frontmatter written as `yaml` in the file at `path`.
-pub fn Frontmatter.parse(yaml: str, path: str) -> Frontmatter fails { RuleError } {
+pub fn Frontmatter.parse(yaml: str, path: str) -> Frontmatter fails { Rule.Error } {
     let fields = Fields.parse(yaml, path) catch { bad => fail .Yaml { bad } }
     let data = frontmatter_settings(fields) catch { bad => fail .Yaml { bad } }
     data.fail_when = fail_when_of(fields)
@@ -281,7 +281,7 @@ pub fn Rule.new(
     examples_dir: Option<str>,
     move prose: Option<str>,
     move inline_examples: Vec<InlineExample>,
-) -> Rule fails { RuleError } {
+) -> Rule fails { Rule.Error } {
     let id = match std.mem.take(mut data.id) {
         .Some(id) => if id.is_empty() { file_stem(source) } else { id },
         .None => file_stem(source),

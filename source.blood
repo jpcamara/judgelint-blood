@@ -43,8 +43,8 @@ priv fn space_before(line: [u8], end: u64) -> u64 {
 pub fn has_judgehint(line: [u8]) -> bool {
     let from = 0
     loop {
-        let at = std.bytes.find(line, from, line.len, HINT)
-        if at == line.len { return false }
+        let at = std.bytes.find(line, from, line.len(), HINT)
+        if at == line.len() { return false }
         let end = at
         loop {
             let space = space_before(line, end)
@@ -59,10 +59,10 @@ pub fn has_judgehint(line: [u8]) -> bool {
 /// Appends `text` as the inside of a JSON string.
 pub fn push_json_text(mut out: std.bytes.Bytes, text: [u8]) {
     let at = 0
-    while at < text.len {
+    while at < text.len() {
         let stop = std.json.find_escape(text, at)
         out.push_bytes(text[at..stop])
-        if stop < text.len { std.json.push_escape_byte(mut out, text[stop]) }
+        if stop < text.len() { std.json.push_escape_byte(mut out, text[stop]) }
         at = stop + 1
     }
 }
@@ -74,10 +74,10 @@ pub fn push_json_text(mut out: std.bytes.Bytes, text: [u8]) {
 pub fn push_numbered(mut out: std.bytes.Bytes, text: [u8], mut scan: Scan) {
     let number: u64 = 0
     let at = 0
-    while at < text.len {
-        let newline = std.bytes.find_byte(text, at, text.len, '\n')
+    while at < text.len() {
+        let newline = std.bytes.find_byte(text, at, text.len(), '\n')
         // A line's end is `\n` or `\r\n`; a `\r` that ends the text stays.
-        let end = if newline < text.len && newline > at && text[newline - 1] == '\r' { newline - 1 } else { newline }
+        let end = if newline < text.len() && newline > at && text[newline - 1] == '\r' { newline - 1 } else { newline }
         number += 1
         scan.line_count += 1
         if has_judgehint(text[at..end]) { scan.hints.push(scan.line_count) }
@@ -100,7 +100,7 @@ pub fn push_windows(line_count: u64, size: u64, mut into: Vec<Lines>) {
 
 /// Whether a range has a judgehint the model should weigh. A directory's
 /// hints count for all of it.
-pub fn Scan.hinted(scan: Scan, lines: Lines, directory: bool) -> bool {
+pub fn Scan.has_hint(scan: Scan, lines: Lines, directory: bool) -> bool {
     !scan.hints.is_empty() && (directory || scan.hints.any({ line => line >= lines.first && line <= lines.last }))
 }
 
@@ -163,7 +163,7 @@ pub fn push_directory(
     project: Project, source: Source, changed: bool, mut out: std.bytes.Bytes, mut scan: Scan, mut text: std.bytes.Bytes,
 ) -> Option<Vec<str>>
     needs { std.sys.Fs, std.sys.Process, std.os.Libc }
-    fails { ProjectError }
+    fails { Project.Error }
 {
     push_heading(mut out, "Directory: ", source.shown())
     let named = out.len()
@@ -197,7 +197,7 @@ pub fn push_directory(
 /// by its name there. Fails when one can no longer be sent.
 pub fn Source.push_again(source: Source, project: Project, held: Option<Held>, mut out: std.bytes.Bytes, mut text: std.bytes.Bytes)
     needs { std.sys.Fs, std.sys.Process, std.os.Libc }
-    fails { ProjectError }
+    fails { Project.Error }
 {
     let scan = Scan {}
     match source.origin {

@@ -23,7 +23,7 @@ priv const BINARY_FORMATS: [str; 46] = [
 /// Which files a project holds: the working tree's, or only those git
 /// tracks, read as committed, as a pull request is.
 @derive(Copy, Eq)
-pub enum Holds {
+pub enum Project.Holds {
     WorkingTree
     Tracked
 }
@@ -52,9 +52,9 @@ pub enum Contents {
 }
 
 /// What kept the project from being opened or read.
-pub enum ProjectError {
+pub enum Project.Error {
     NotOpened { root: str, cause: std.sys.IoKind }
-    Git { bad: GitError }
+    Git { bad: Git.Error }
     Pattern { bad: BadPattern }
     Unread { path: str, cause: std.sys.IoKind }
     NotSendable { why: str }
@@ -66,7 +66,7 @@ pub enum ProjectError {
 }
 
 /// What the user is told.
-pub fn ProjectError.message(error: ProjectError) -> str {
+pub fn Project.Error.message(error: Project.Error) -> str {
     match error {
         .NotOpened { root, cause } => "Couldn't open $root: ${cause.message()}",
         .Git { bad } => bad.message(),
@@ -94,7 +94,7 @@ pub fn Unsendable.why(reason: Unsendable, path: str) -> str {
 /// Whether `path` is named like a format that's never code.
 pub fn is_binary_format(path: str) -> bool {
     let extension = std.path.extension_view(path) ?? return false
-    BINARY_FORMATS.any(|format| extension.eq_ignore_ascii_case(format))
+    BINARY_FORMATS.any { format => extension.eq_ignore_ascii_case(format) }
 }
 
 /// The commit a pull request's files are read from, and the files the
@@ -141,7 +141,7 @@ priv fn io_kind_of(errno: std.os.Errno) -> std.sys.IoKind {
 }
 
 /// The files the working tree has changed since HEAD.
-priv fn changed_since_head(git: Git) -> std.Set<str> needs { std.sys.Process } fails { GitError } {
+priv fn changed_since_head(git: Git) -> std.Set<str> needs { std.sys.Process } fails { Git.Error } {
     let names = git.output(["diff", "--name-only", "-z", "--no-renames", "--relative", "HEAD"])?
     let changed: std.Set<str> = std.Set.new()
     for name in std.text.from_utf8_lossy(names).split("\0") {
@@ -151,9 +151,9 @@ priv fn changed_since_head(git: Git) -> std.Set<str> needs { std.sys.Process } f
 }
 
 /// Opens the project in the directory `git` runs in.
-pub fn Project.open(move git: Git, holds: Holds) -> Project
+pub fn Project.open(move git: Git, holds: Project.Holds) -> Project
     needs { std.sys.Fs, std.sys.Process, std.os.Libc }
-    fails { ProjectError }
+    fails { Project.Error }
 {
     let root = std.sys.Fs.resolve(git.dir) catch { cause => fail .NotOpened { root: git.dir.clone(), cause: cause.kind } }
     let dir = std.os.DirFd.open_dir(root) catch {
@@ -164,7 +164,7 @@ pub fn Project.open(move git: Git, holds: Holds) -> Project
     let committed: Option<Committed> = .None
     if holds == .Tracked && listed is .Some(_) {
         let changed = changed_since_head(git) catch { bad => fail .Git { bad } }
-        let commit = Commit.new(git, "HEAD") catch { bad => fail .Git { bad } }
+        let commit = Commit.load(git, "HEAD") catch { bad => fail .Git { bad } }
         committed = .Some(Committed { commit, changed })
     }
     Project { root, git, dir, listed, committed, tree: std.sync.Mutex.new(.None) }
@@ -209,7 +209,7 @@ priv fn Project.at(project: Project, path: str) -> str {
 }
 
 /// Lets go of the listing once the files are found.
-pub fn Project.release(project: Project) {
+pub fn Project.clear_tree(project: Project) {
     project.tree.with { mut tree => tree = .None }
 }
 
@@ -290,7 +290,7 @@ priv fn Project.is_in_tree(project: Project, base: str) -> bool needs { std.os.L
 
 /// Whether a part of a pattern has no wildcard, so names one thing.
 priv fn is_literal_part(part: str) -> bool {
-    part.skip_bytes(0, |b| b != '*' && b != '?' && b != '[' && b != '{' && b != '\\') == part.len()
+    part.skip_bytes(0) { b => b != '*' && b != '?' && b != '[' && b != '{' && b != '\\' } == part.len()
 }
 
 /// The entries of the tree listing under `base` that `pattern` matches.
@@ -313,7 +313,7 @@ priv fn Project.find_in_tree(project: Project, base: str, pattern: str) -> Vec<E
 /// The files and directories a pattern matches, sorted.
 pub fn Project.find(project: Project, pattern: str) -> Vec<Entry> needs { std.sys.Fs, std.os.Libc } fails { BadPattern } {
     let parts = pattern.split("/")
-    let literal = parts.find_index(|part| !is_literal_part(part)) ?? parts.len()
+    let literal = parts.find_index { part => !is_literal_part(part) } ?? parts.len()
     if literal == parts.len() {
         return match project.kind_of(pattern, 0) {
             .Some(kind) => [Entry { path: pattern.clone(), is_dir: kind == .Dir }],
@@ -332,10 +332,10 @@ pub fn Project.find(project: Project, pattern: str) -> Vec<Entry> needs { std.sy
         let depth: Option<u64> = if recursive { .None } else { .Some(parts.len() - literal) }
         let prefix = if base.is_empty() { "" } else { "$base/" }
         let under = walk_tree(on_disk, prefix, !is_hidden(rest), depth, !recursive)
-        under.retain(|entry| walk.glob_at(pattern, 0, entry.path, 0, .Sensitive))
+        under.retain { entry => walk.glob_at(pattern, 0, entry.path, 0, .Sensitive) }
         under
     }
-    found.sort_unstable_by(|a, b| a.path.cmp(b.path))
+    found.sort_unstable_by { a, b => a.path.cmp(b.path) }
     found
 }
 
@@ -428,15 +428,15 @@ priv fn Project.open_without_links(project: Project, relative: str) -> std.os.Fd
 
 /// Whether a relative path stays inside the directory it starts in: not
 /// absolute, and with no `..` or leading `.`.
-priv fn is_plain(relative: str) -> bool {
+priv fn is_contained(relative: str) -> bool {
     if relative.starts_with("/") || relative == "." || relative.starts_with("./") { return false }
-    !std.text.split_views(relative, "/").any(|part| part == "..")
+    !std.text.split_views(relative, "/").any { part => part == ".." }
 }
 
 /// Opens a file to send, with its path relative to the project.
-priv fn Project.open_inside(project: Project, path: str) -> Opened needs { std.sys.Fs, std.os.Libc } fails { ProjectError } {
+priv fn Project.open_inside(project: Project, path: str) -> Opened needs { std.sys.Fs, std.os.Libc } fails { Project.Error } {
     let relative = path.strip_prefix("./") ?? path.clone()
-    if is_plain(relative) {
+    if is_contained(relative) {
         let opened = try project.open_without_links(relative)
         match move opened {
             .Ok(fd) => return .File { fd, inside: relative },
@@ -496,9 +496,9 @@ priv fn text_or_binary(mut bytes: std.bytes.Bytes) -> Contents {
 /// A file the working tree changed since the pull request's commit, as
 /// committed: what judgelint judges is the pull request, not what a step
 /// before it wrote over it. None for any other file.
-priv fn Project.as_committed_into(project: Project, path: str, inside: str, mut into: std.bytes.Bytes) -> Option<Contents>
+priv fn Project.read_committed_into(project: Project, path: str, inside: str, mut into: std.bytes.Bytes) -> Option<Contents>
     needs { std.sys.Process }
-    fails { ProjectError }
+    fails { Project.Error }
 {
     let committed = if project.committed is .Some(held) { held } else { return .None }
     if !committed.changed.contains_str(inside) { return .None }
@@ -514,12 +514,12 @@ priv fn Project.as_committed_into(project: Project, path: str, inside: str, mut 
 /// Reads an open file that `inside` names in the project.
 priv fn Project.read_opened_into(project: Project, path: str, inside: str, fd: std.os.Fd, mut into: std.bytes.Bytes) -> Contents
     needs { std.sys.Process, std.os.Libc }
-    fails { ProjectError }
+    fails { Project.Error }
 {
     if project.listed is .Some(listed) && (try listed.binary_search(inside)) is .Err(_) {
         return .Unsendable { reason: .Ignored }
     }
-    if project.as_committed_into(path, inside, mut into)? is .Some(contents) { return contents }
+    if project.read_committed_into(path, inside, mut into)? is .Some(contents) { return contents }
     let loaded = load_into(fd, MAX_FILE_BYTES, mut into) catch {
         errno => fail .Unread { path: path.clone(), cause: io_kind_of(errno) },
     }
@@ -537,10 +537,10 @@ priv fn Project.read_opened_into(project: Project, path: str, inside: str, fd: s
 /// error.
 pub fn Project.read_into(project: Project, path: str, mut into: std.bytes.Bytes) -> Contents
     needs { std.sys.Fs, std.sys.Process, std.os.Libc }
-    fails { ProjectError }
+    fails { Project.Error }
 {
     let relative = path.strip_prefix("./") ?? path.clone()
-    if project.as_committed_into(path, relative, mut into)? is .Some(contents) { return contents }
+    if project.read_committed_into(path, relative, mut into)? is .Some(contents) { return contents }
     match move project.open_inside(path)? {
         .Outside => .Unsendable { reason: .Excluded { why: "$path is outside the project" } },
         .Missing => .Unsendable { reason: .Excluded { why: "$path doesn't lead to a file" } },
@@ -556,9 +556,9 @@ pub fn Project.read_into(project: Project, path: str, mut into: std.bytes.Bytes)
 /// the path the long way round, which says what it is.
 pub fn Project.read_from_into(project: Project, dir: std.os.DirFd, path: str, mut into: std.bytes.Bytes) -> Contents
     needs { std.sys.Fs, std.sys.Process, std.os.Libc }
-    fails { ProjectError }
+    fails { Project.Error }
 {
-    if project.as_committed_into(path, path, mut into)? is .Some(contents) { return contents }
+    if project.read_committed_into(path, path, mut into)? is .Some(contents) { return contents }
     let opened = try dir.open_at_bytes(path[name_start(path)..], file_flags(), 0)
     match move opened {
         .Ok(fd) => {
@@ -580,7 +580,7 @@ pub struct Held {
 /// `held` is opened by its name there.
 pub fn Project.read_text_into(project: Project, path: str, held: Option<Held>, mut into: std.bytes.Bytes)
     needs { std.sys.Fs, std.sys.Process, std.os.Libc }
-    fails { ProjectError }
+    fails { Project.Error }
 {
     let contents = if held is .Some(open) && path[..name_start(path)] == open.name {
         project.read_from_into(open.dir, path, mut into)?
@@ -593,7 +593,7 @@ pub fn Project.read_text_into(project: Project, path: str, held: Option<Held>, m
 /// The text of a file that must be sendable.
 pub fn Project.read_text(project: Project, path: str) -> str
     needs { std.sys.Fs, std.sys.Process, std.os.Libc }
-    fails { ProjectError }
+    fails { Project.Error }
 {
     let text = std.bytes.Bytes.new()
     project.read_text_into(path, .None, mut text)?
@@ -601,7 +601,7 @@ pub fn Project.read_text(project: Project, path: str) -> str
 }
 
 /// A config file's text: it must be a regular file, and small.
-priv fn config_text(path: str, fd: std.os.Fd) -> str needs { std.os.Libc } fails { ProjectError } {
+priv fn config_text(path: str, fd: std.os.Fd) -> str needs { std.os.Libc } fails { Project.Error } {
     let bytes = std.bytes.Bytes.new()
     let loaded = load_into(fd, MAX_CONFIG_BYTES, mut bytes) catch {
         errno => fail .Unread { path: path.clone(), cause: io_kind_of(errno) },
@@ -615,7 +615,7 @@ priv fn config_text(path: str, fd: std.os.Fd) -> str needs { std.os.Libc } fails
 
 /// The project's config file, or none when there's none: like a file to
 /// send, it must be a regular file inside the project, and small.
-pub fn Project.read_config(project: Project, path: str) -> Option<str> needs { std.sys.Fs, std.os.Libc } fails { ProjectError } {
+pub fn Project.read_config(project: Project, path: str) -> Option<str> needs { std.sys.Fs, std.os.Libc } fails { Project.Error } {
     if project.kind_of(path, std.os.AT_SYMLINK_NOFOLLOW) is .None { return .None }
     match move project.open_inside(path)? {
         .Outside => fail .ConfigOutside { path: path.clone() },
@@ -629,7 +629,7 @@ pub fn Project.read_config(project: Project, path: str) -> Option<str> needs { s
 
 /// A config named on the command line, wherever it is: whoever runs
 /// judgelint chose it. It must still be a regular file, and small.
-pub fn read_named_config(path: str) -> str needs { std.sys.Fs, std.os.Libc } fails { ProjectError } {
+pub fn read_named_config(path: str) -> str needs { std.sys.Fs, std.os.Libc } fails { Project.Error } {
     let fd = std.sys.Fs.open(path, .Read) catch { cause => fail .NoConfig { path: path.clone(), cause: cause.kind } }
     defer std.sys.Fs.close_quiet(move fd)
     config_text(path, fd)?

@@ -14,7 +14,7 @@ test "leads and slugs" {
     assert severity_of("You should prefer this") == .Warning
     assert severity_of("You should never") == .Error
     assert slug("!!!") == "rule"
-    assert plain("**Bold**  and\tspaced ") == "Bold and spaced"
+    assert unmarked("**Bold**  and\tspaced ") == "Bold and spaced"
 }
 
 test "bullets with examples" {

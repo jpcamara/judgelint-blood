@@ -17,10 +17,10 @@ priv const LANES: u64 = 2
 
 /// Why sending stopped.
 pub enum SendError {
-    Ask { bad: AskError }
+    Ask { bad: Client.Error }
     /// A source isn't what was planned.
     Changed { path: str }
-    Cache { bad: CacheError }
+    Cache { bad: Cache.Error }
 }
 
 /// What the user is told.
@@ -106,7 +106,7 @@ priv fn Preparer.make_ready(mut preparer: Preparer, sending: Sending, pending: [
             if !same && ready.changed is .None { ready.changed = .Some(Stale { at: index, path: ask.source.path.clone() }) }
         }
         if !same { continue }
-        ready.requests.push(sending.targets[request.model].with_body(preparer.body(sending, ask, request)))
+        ready.requests.push(sending.targets[request.model].to_request(preparer.body(sending, ask, request)))
         ready.indices.push(index)
     }
 }
@@ -115,7 +115,7 @@ priv fn Preparer.make_ready(mut preparer: Preparer, sending: Sending, pending: [
 /// file named by a path with no `..` in it.
 priv fn directory_of(plan: Plan, index: u64) -> Option<str> {
     let ask = if plan.jobs[plan.requests[index].job] is .Waiting { ask } { ask } else { return .None }
-    if !(ask.source.origin is .File) || !is_plain(ask.source.path) { return .None }
+    if !(ask.source.origin is .File) || !is_contained(ask.source.path) { return .None }
     .Some(ask.source.path[..name_start(ask.source.path)].clone())
 }
 
@@ -123,7 +123,7 @@ priv fn directory_of(plan: Plan, index: u64) -> Option<str> {
 /// one's directory, `name`, or, with no name, aren't about one file.
 priv fn run_in(plan: Plan, pending: [u64], name: Option<str>) -> u64 {
     let count = 1
-    while count < pending.len && directory_of(plan, pending[count]) == name { count += 1 }
+    while count < pending.len() && directory_of(plan, pending[count]) == name { count += 1 }
     count
 }
 
@@ -148,9 +148,9 @@ priv fn Preparer.prepare_in(mut preparer: Preparer, sending: Sending, pending: [
 priv fn Preparer.prepare(mut preparer: Preparer, sending: Sending, pending: [u64]) -> Ready
     needs { std.sys.Fs, std.sys.Process, std.os.Libc }
 {
-    let ready = Ready { requests: Vec.with_capacity(pending.len), indices: Vec.with_capacity(pending.len) }
+    let ready = Ready { requests: Vec.with_capacity(pending.len()), indices: Vec.with_capacity(pending.len()) }
     let from = 0
-    while from < pending.len {
+    while from < pending.len() {
         let name = directory_of(sending.plan, pending[from])
         let to = from + run_in(sending.plan, pending[from..], name)
         match move name {
@@ -244,7 +244,7 @@ priv fn Receiver.fail_at(mut receiver: Receiver, at: u64, move error: SendError)
 /// How many requests the job of the request at `at`, its first, has.
 priv fn requests_of_job(requests: [Request], at: u64) -> u64 {
     let end = at + 1
-    while end < requests.len && requests[end].job == requests[at].job { end += 1 }
+    while end < requests.len() && requests[end].job == requests[at].job { end += 1 }
     end - at
 }
 
@@ -307,11 +307,11 @@ priv fn Receiver.keep(mut receiver: Receiver, run: Run, plan: Plan, index: u64, 
     }
     let slot = receiver.slots[index - receiver.from]
     let state = std.enc.hex_32(ask.state_digest)
-    for i in 0..places.len {
+    for i in 0..places.len() {
         let values = receiver.read.get(i) ?? continue
         let key = Cache.key(plan.questions[receiver.ids[i]].digest, state, model.label)
-        run.cache.put(mut receiver.added, key, values) catch { bad => fail .Cache { bad } }
-        receiver.answers[slot * run.models.len() + request.model.index.to_u64()].set(places[i].to_u64(), values)
+        run.cache.insert(mut receiver.added, key, values) catch { bad => fail .Cache { bad } }
+        receiver.answers[slot * run.models.len() + request.model.index()].set(places[i].to_u64(), values)
     }
     receiver.open[slot] -= 1
 }
@@ -332,7 +332,7 @@ priv fn Receiver.receive(
                 let kept = try receiver.keep(run, plan, index, response.bytes())
                 return if kept is .Err(error) { .Failed { error } } else { .Answered }
             }
-            if !RETRY_STATUSES.any(|status| status == response.status) || attempt > RETRIES {
+            if !RETRY_STATUSES.any({ status => status == response.status }) || attempt > RETRIES {
                 return .Failed { error: .Ask { bad: .Status { label, code: response.status, detail: error_detail(response.bytes()) } } }
             }
             .Again { after_ms: retry_after_ms(response) ?? (500 << (attempt - 1)) }
@@ -350,13 +350,13 @@ priv fn Receiver.receive(
 /// weren't sent.
 priv fn Receiver.fill_cached(mut receiver: Receiver, run: Run, plan: Plan, ask: Ask, slot: u64)
     needs { std.sys.Fs }
-    fails { CacheError }
+    fails { Cache.Error }
 {
     if run.cache.is_empty() { return }
     let state = std.enc.hex_32(ask.state_digest)
     let set = plan.sets[ask.set]
     for id in run.models.ids() {
-        let at = slot * run.models.len() + id.index.to_u64()
+        let at = slot * run.models.len() + id.index()
         for place in 0..set.questions.len() {
             if receiver.answers[at].get(place) is .Some(_) { continue }
             let question = plan.questions[set.questions[place]]
@@ -385,7 +385,7 @@ priv fn Receiver.settle(mut receiver: Receiver, run: Run, plan: Plan) needs { st
 
 /// Reads what came back for the requests of `ready`, sent `attempt` times,
 /// and says which to send again.
-priv fn Receiver.take(
+priv fn Receiver.read_results(
     mut receiver: Receiver, sending: Sending, ready: Ready, results: [Result<http.ClientResponse, http.ClientError>], attempt: u64,
 ) -> Retry
     needs { std.sys.Fs }
@@ -417,15 +417,15 @@ priv fn Receiver.send_all(mut receiver: Receiver, sending: Sending, lanes: [std.
     let window = 0
     while window * REQUESTS_AT_ONCE < total && receiver.failed is .None {
         let from = window * REQUESTS_AT_ONCE
-        let made: Option<Ready> = if lanes.is_empty() { .None } else { (try lanes[window % lanes.len].recv()).ok() }
+        let made: Option<Ready> = if lanes.is_empty() { .None } else { (try lanes[window % lanes.len()].recv()).ok() }
         let ready = made ?? receiver.preparer.prepare(sending, window_of(sending.plan, window))
         receiver.open_window(sending.run, sending.plan, from, std.num.min(from + REQUESTS_AT_ONCE, total))
-        let again = receiver.take(sending, ready, http.Client.execute_all(ready.requests, REQUESTS_AT_ONCE), 1)
+        let again = receiver.read_results(sending, ready, http.Client.execute_all(ready.requests, REQUESTS_AT_ONCE), 1)
         let attempt = 2
         while !again.indices.is_empty() {
             std.time.sleep(std.time.millis(again.wait_ms.to_i64()))
             let resent = receiver.preparer.prepare(sending, again.indices)
-            again = receiver.take(sending, resent, http.Client.execute_all(resent.requests, REQUESTS_AT_ONCE), attempt)
+            again = receiver.read_results(sending, resent, http.Client.execute_all(resent.requests, REQUESTS_AT_ONCE), attempt)
             attempt += 1
         }
         receiver.settle(sending.run, sending.plan)
@@ -441,7 +441,7 @@ priv fn send_part(sending: Sending, lanes: [std.sync.Channel<Ready>], part: u64)
     needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.os.Libc }
 {
     if part > 0 {
-        prepare_lane(sending, lanes[part - 1], part - 1, lanes.len)
+        prepare_lane(sending, lanes[part - 1], part - 1, lanes.len())
         return .None
     }
     let receiver = Receiver {}

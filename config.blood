@@ -19,7 +19,7 @@ pub const RETRIES: u64 = 3
 priv const UNCERTAIN_BAND: f64 = 0.3
 
 /// A config judgelint can't use.
-pub enum ConfigError {
+pub enum Config.Error {
     Yaml { bad: BadYaml }
     Pattern { bad: BadPattern }
     NoModels
@@ -31,13 +31,13 @@ pub enum ConfigError {
     BadAuth { text: str }
     BadPrice
     /// The config file can't be read.
-    Unread { bad: ProjectError }
-    Git { bad: GitError }
+    Unread { bad: Project.Error }
+    Git { bad: Git.Error }
     NoFile { file: str }
 }
 
 /// What the user is told.
-pub fn ConfigError.message(error: ConfigError) -> str {
+pub fn Config.Error.message(error: Config.Error) -> str {
     match error {
         .Yaml { bad } => bad.message(),
         .Pattern { bad } => bad.message(),
@@ -84,7 +84,7 @@ pub fn expand_env(value: str) -> str needs { std.sys.Env } fails { Unset } {
     let at = 0
     while at < value.len() {
         let open = value.find_from("$${", at) ?? break
-        let Some(close) = reference_end(value, open + 2) else {
+        let .Some(close) = reference_end(value, open + 2) else {
             out.push(value[at..open + 2])
             at = open + 2
             continue
@@ -116,7 +116,7 @@ pub fn is_local(url: str) -> bool {
 /// Whether an endpoint's address, once expanded, is on this machine. One
 /// that can't be expanded yet isn't known to be.
 priv fn is_local_base(api_base: Option<str>) -> bool needs { std.sys.Env } {
-    let Some(base) = api_base else { return false }
+    let .Some(base) = api_base else { return false }
     let expanded: Option<str> = try expand_env(base)
     if expanded is .Some(url) { is_local(url) } else { false }
 }
@@ -133,7 +133,7 @@ pub enum Auth {
 }
 
 /// The auth a config names.
-pub fn Auth.parse(text: str) -> Auth fails { ConfigError } {
+pub fn Auth.parse(text: str) -> Auth fails { Config.Error } {
     match text {
         "bearer" => .Bearer,
         "basic" => .Basic,
@@ -329,7 +329,7 @@ priv fn own_or<T>(move own: Option<T>, move preset: Option<T>) -> Option<T> {
 }
 
 /// `own`, or else the preset's, or else `fallback`, which must be at least 1.
-priv fn limit(own: Option<u64>, preset: Option<u64>, fallback: u64, key: str) -> u64 fails { ConfigError } {
+priv fn limit(own: Option<u64>, preset: Option<u64>, fallback: u64, key: str) -> u64 fails { Config.Error } {
     let n = own ?? preset ?? fallback
     if n == 0 { fail .BadCount { key: key.clone() } }
     n
@@ -337,9 +337,9 @@ priv fn limit(own: Option<u64>, preset: Option<u64>, fallback: u64, key: str) ->
 
 /// The endpoint a model's settings name, with its preset filling in what
 /// they leave out.
-priv fn endpoint_from_settings(move settings: ModelSettings) -> Endpoint needs { std.sys.Env } fails { ConfigError } {
+priv fn endpoint_from_settings(move settings: ModelSettings) -> Endpoint needs { std.sys.Env } fails { Config.Error } {
     let provider = settings.provider.clone() ?? "custom"
-    let found = Preset.find(provider)
+    let found = Preset.get(provider)
     let known = found.is_some()
     // A provider with no preset fills nothing in.
     let preset = found ?? Preset { name: provider.clone() }
@@ -385,12 +385,12 @@ priv fn endpoint_from_settings(move settings: ModelSettings) -> Endpoint needs {
 }
 
 /// The endpoint a name gives: "provider" or "provider:model".
-pub fn Endpoint.from_name(text: str) -> Endpoint needs { std.sys.Env } fails { ConfigError } {
+pub fn Endpoint.from_name(text: str) -> Endpoint needs { std.sys.Env } fails { Config.Error } {
     endpoint_from_settings(move settings_from_name(text))?
 }
 
 /// The endpoint one entry of `models` gives: a name, or a mapping.
-pub fn Endpoint.from_entry(fields: Fields, entry: yaml.NodeId) -> Endpoint needs { std.sys.Env } fails { ConfigError } {
+pub fn Endpoint.from_entry(fields: Fields, entry: yaml.NodeId) -> Endpoint needs { std.sys.Env } fails { Config.Error } {
     match fields.doc.kind(entry) {
         .Scalar => Endpoint.from_name(fields.name(entry) ?? fail .BadEntry)?,
         .Map => {
@@ -442,7 +442,7 @@ priv fn file_settings(fields: Fields) -> FileSettings fails { BadYaml } {
 }
 
 /// The endpoints `entries` names: one entry, or a list of them.
-priv fn endpoints_of(fields: Fields, entries: yaml.NodeId) -> Vec<Endpoint> needs { std.sys.Env } fails { ConfigError } {
+priv fn endpoints_of(fields: Fields, entries: yaml.NodeId) -> Vec<Endpoint> needs { std.sys.Env } fails { Config.Error } {
     if fields.doc.kind(entries) != .Seq { return [Endpoint.from_entry(fields, entries)?] }
     let models: Vec<Endpoint> = []
     for entry in fields.children(entries) { models.push(Endpoint.from_entry(fields, entry)?) }
@@ -452,7 +452,7 @@ priv fn endpoints_of(fields: Fields, entries: yaml.NodeId) -> Vec<Endpoint> need
 /// The config in `text`, the contents of `file`, or the defaults when there
 /// is no file. `model`, from --model, replaces the file's models.
 pub fn Config.parse(text: Option<str>, file: str, model: Option<str>) -> Config
-    needs { std.sys.Env } fails { ConfigError } {
+    needs { std.sys.Env } fails { Config.Error } {
     let fields = Fields.parse(text ?? "", file) catch { bad => fail .Yaml { bad } }
     let settings = file_settings(fields) catch { bad => fail .Yaml { bad } }
     let models: Vec<Endpoint> = if model is .Some(name) {
@@ -489,7 +489,7 @@ pub fn Config.label(config: Config) -> str {
 /// project's own is read like a file to send.
 pub fn Config.load(project: Project, path: Option<str>, model: Option<str>, commit: Option<Commit>) -> Config
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc }
-    fails { ConfigError }
+    fails { Config.Error }
 {
     let file = path.clone() ?? CONFIG_FILE
     let text: Option<str> = if commit is .Some(trusted) && !file.starts_with("/") {

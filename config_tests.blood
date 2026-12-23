@@ -2,14 +2,14 @@
 namespace judgelint
 
 /// The config a .judgelint.yml of `yaml` gives, with --model `model`.
-priv fn config_of(yaml: str, model: Option<str>) -> Config needs { std.sys.Env } fails { ConfigError } {
+priv fn config_of(yaml: str, model: Option<str>) -> Config needs { std.sys.Env } fails { Config.Error } {
     Config.parse(.Some(yaml.clone()), CONFIG_FILE, model)?
 }
 
 /// The endpoint a model entry written as `yaml` gives.
-priv fn endpoint_of(yaml: str) -> Endpoint needs { std.sys.Env } fails { ConfigError } {
+priv fn endpoint_of(yaml: str) -> Endpoint needs { std.sys.Env } fails { Config.Error } {
     let config = config_of("models: [$yaml]\n", .None)?
-    config.models.pop() ?? fail ConfigError.NoModels
+    config.models.pop() ?? fail Config.Error.NoModels
 }
 
 priv fn config_labels(config: Config) -> Vec<str> {

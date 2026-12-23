@@ -60,9 +60,9 @@ test "an empty file is asked about by a rule about the whole file" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc, std.tasks.PoolTasks } {
         let files = [TestFile { path: "app/a.rb", text: "" }]
         let plan = test_plan("", [test_rule("exports", "scope: file")?, test_rule("smell", "")?], files)?
-        let set = set_of(plan.jobs.values_view()[0]) ?? SetId { index: 9 }
+        let set = set_of(plan.jobs.values_view()[0]) ?? fail std.NotFound {}
         // A window rule has no lines to ask about.
-        assert [asked.rule.index for asked in plan.sets[set].by_rule] == [0]
+        assert [asked.rule.index() for asked in plan.sets[set].by_rule] == [0]
     }
 }
 
@@ -112,14 +112,14 @@ test "a window no model answered leaves the rule refused unless another breaks i
         let models = test_models(config)?
         let cache = Cache.open(.None)?
         defer Cache.close(move cache)
-        let project = Project.open(Git.in_dir(dir.path()), .WorkingTree)?
+        let project = Project.open(Git.from_dir(dir.path()), .WorkingTree)?
         defer Project.close(move project)
         let run = Run.new(project, config, rules, models, cache)
         let plan = Plan {}
         let none: Option<Changes> = .None
         let paths: Vec<str> = ["app/a.rb"]
         assert plan.absorb(plan_files(run, Candidates { paths, changes: none, listed: false }, 1)) is .None
-        let set = plan.sets[set_of(plan.jobs.values_view()[0]) ?? SetId { index: 9 }]
+        let set = plan.sets[set_of(plan.jobs.values_view()[0]) ?? fail std.NotFound {}]
         let source = Source { path: "app/a.rb", shown_as: .None, origin: .File }
 
         let refused = verdicts_for(run, plan.questions, set, two_answers(.Some(0.1), .None), source, .None)
@@ -142,7 +142,7 @@ test "a change to a link that is a directory touches it" {
         let models = test_models(config)?
         let cache = Cache.open(.None)?
         defer Cache.close(move cache)
-        let project = Project.open(Git.in_dir(dir.path()), .WorkingTree)?
+        let project = Project.open(Git.from_dir(dir.path()), .WorkingTree)?
         defer Project.close(move project)
         let run = Run.new(project, config, rules, models, cache)
         // The link itself, a file in it, and a file beside it.
@@ -170,7 +170,7 @@ test "a directory's state is its files and then the context" {
         let models = test_models(config)?
         let cache = Cache.open(.None)?
         defer Cache.close(move cache)
-        let project = Project.open(Git.in_dir(dir.path()), .WorkingTree)?
+        let project = Project.open(Git.from_dir(dir.path()), .WorkingTree)?
         defer Project.close(move project)
         let run = Run.new(project, config, rules, models, cache)
         let planner = Planner {}

@@ -31,11 +31,11 @@ test "a line ends at its line feed, with or without a carriage return" {
 
 test "judgehints are read from comments only" {
     let (state, scan) = numbered("x # judgehint: kept short\n")
-    assert scan.line_count == 1 && scan.hinted(Lines { first: 1, last: 1 }, false)
+    assert scan.line_count == 1 && scan.has_hint(Lines { first: 1, last: 1 }, false)
     assert state == "1: x # judgehint: kept short\\n"
 
     let (_, quoted) = numbered("raise \"judgehint: not a comment\"\n")
-    assert !quoted.hinted(Lines { first: 1, last: 1 }, false)
+    assert !quoted.has_hint(Lines { first: 1, last: 1 }, false)
 
     for line in ["// judgehint: a", "--judgehint: b", "/*   judgehint: c */", "<!-- judgehint: d -->", ";\tjudgehint: e"] {
         assert has_judgehint(line)
@@ -47,9 +47,9 @@ test "judgehints are read from comments only" {
 test "a hint counts for the window it's in, or for the whole directory" {
     let (_, scan) = numbered("a\nb # judgehint: why\nc\n")
     assert scan.hints == [2]
-    assert !scan.hinted(Lines { first: 3, last: 3 }, false)
-    assert scan.hinted(Lines { first: 3, last: 3 }, true)
-    assert !Scan {}.hinted(Lines { first: 1, last: 9 }, true)
+    assert !scan.has_hint(Lines { first: 3, last: 3 }, false)
+    assert scan.has_hint(Lines { first: 3, last: 3 }, true)
+    assert !Scan {}.has_hint(Lines { first: 1, last: 9 }, true)
 }
 
 test "a judgehint may follow any white space, and a last line keeps its carriage return" {
@@ -69,7 +69,7 @@ test "a directory is its files" {
         let root = dir.path()
         write_in(root, "a/index.rb", b"one\n")?
         write_in(root, "a/helper.rb", b"SMELL # judgehint: kept\n")?
-        let project = Project.open(Git.in_dir(root), .WorkingTree)?
+        let project = Project.open(Git.from_dir(root), .WorkingTree)?
         defer Project.close(move project)
         let source = Source { path: "a", shown_as: .None, origin: .File }
         let out = std.bytes.Bytes.new()
@@ -98,7 +98,7 @@ test "a directory that can't all be sent is unjudgeable" {
         write_in(root, "a/index.rb", b"one\n")?
         write_in(root, "a/data.bin", b"x\0y")?
         write_in(root, "a/logo.png", b"x\0y")?
-        let project = Project.open(Git.in_dir(root), .WorkingTree)?
+        let project = Project.open(Git.from_dir(root), .WorkingTree)?
         defer Project.close(move project)
         let source = Source { path: "a", shown_as: .None, origin: .File }
         let out = std.bytes.Bytes.new()
@@ -111,12 +111,12 @@ test "a directory that can't all be sent is unjudgeable" {
         assert push_directory(project, source, true, mut out, mut scan, mut text)? is .None
         assert out == b"Directory: a\\n\\n" && scan.line_count == 0
         std.sys.Fs.remove("$root/a/data.bin")?
-        project.release()
+        project.clear_tree()
         assert push_directory(project, source, true, mut out, mut scan, mut text)? is .Some(_)
         // 4 MB together at most.
         std.sys.Fs.write("$root/a/big0.rb", Vec.filled(3 << 20, 'x'))?
         std.sys.Fs.write("$root/a/big1.rb", Vec.filled(3 << 20, 'x'))?
-        project.release()
+        project.clear_tree()
         assert push_directory(project, source, false, mut out, mut scan, mut text)? is .None
     }
 }
@@ -128,7 +128,7 @@ test "a directory's name is not a pattern" {
         let root = dir.path()
         write_in(root, "a/pay[1]/bad.rb", b"x\n")?
         write_in(root, "a/pay1/other.rb", b"y\n")?
-        let project = Project.open(Git.in_dir(root), .WorkingTree)?
+        let project = Project.open(Git.from_dir(root), .WorkingTree)?
         defer Project.close(move project)
         let source = Source { path: "a/pay[1]", shown_as: .None, origin: .File }
         let out = std.bytes.Bytes.new()
