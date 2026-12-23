@@ -25,3 +25,28 @@ priv fn test_spec(path: str, content: str) -> Vec<Rule> fails { RuleError } {
 priv fn rule_ids(rules: [Rule]) -> Vec<str> {
     [r.id.clone() for r in rules]
 }
+
+/// Writes a file under `root`, making its directory, and returns its path.
+fn write_in(root: str, relative: str, content: [u8]) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(root, relative)
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? root.clone())?
+    std.sys.Fs.write(path, content.to_vec())?
+    path
+}
+
+/// Runs git in `root`, which must succeed.
+fn test_git(root: str, args: [str]) needs { std.sys.Process } {
+    let command = std.sys.command("git")
+    command.args = ["-c", "user.name=t", "-c", "user.email=t@example.com"]
+    for arg in args { command.args.push(arg.clone()) }
+    command.cwd = root.clone()
+    let ran = try std.sys.run_bytes(command, 0)
+    assert ran is .Ok(done) && done.status is .Code { code } && code == 0
+}
+
+/// Makes `root` a git repository and commits what's in it.
+fn commit_all(root: str) needs { std.sys.Process } {
+    test_git(root, ["init", "-q", "-b", "main"])
+    test_git(root, ["add", "-A"])
+    test_git(root, ["commit", "-qm", "start"])
+}

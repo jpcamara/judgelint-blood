@@ -1,0 +1,48 @@
+/// Tests for running git.
+namespace judgelint
+
+test "lists a repository's files and fails when git does" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let dir = std.test.TempDir.with_prefix("judgelint")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let git = Git.in_dir(root)
+        assert git.files(true)? is .None
+        write_in(root, "a.rb", b"x\n")?
+        write_in(root, "ignored.rb", b"x\n")?
+        write_in(root, ".gitignore", b"ignored.rb\n")?
+        commit_all(root)
+        write_in(root, "new.rb", b"x\n")?
+        assert git.files(true)? == .Some([".gitignore", "a.rb", "new.rb"])
+        assert git.files(false)? == .Some([".gitignore", "a.rb"])
+        write_in(root, ".git/index", b"not an index")?
+        let failed = try git.files(true)
+        assert failed is .Err(bad) && bad.message().contains("git couldn't list the project's files")
+    }
+}
+
+test "a commit lists its regular files and reads them" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let dir = std.test.TempDir.with_prefix("judgelint")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        write_in(root, "app/a.rb", b"one\n")?
+        std.sys.Fs.symlink("a.rb", std.path.join(root, "app/link.rb"))?
+        commit_all(root)
+        write_in(root, "app/a.rb", b"two\n")?
+        let commit = Commit.new(Git.in_dir(root), "HEAD")?
+        assert commit.size("app/a.rb")? == .Some(4)
+        assert commit.read("./app/a.rb")? == .Some(b"one\n")
+        assert commit.size("app/link.rb")? is .None
+        assert commit.read("app/missing.rb")? is .None
+    }
+}
+
+test "refs git could read as options or ranges" {
+    for good in ["main", "origin/main", "v1.2.0", "feature/x-y", "HEAD~1", "HEAD^", "3f2a9c1"] {
+        assert (try check_ref(good)) is .Ok(_)
+    }
+    for bad in ["-x", "--upload-pack=x", "a..b", "a b", ""] {
+        assert (try check_ref(bad)) is .Err(.BadRef { .. })
+    }
+}

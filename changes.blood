@@ -1,0 +1,348 @@
+/// The lines a change touched, from git: everything since the merge base with
+/// a ref, uncommitted work included. Old code outside the change isn't asked
+/// about, so it can't block new work.
+namespace judgelint
+
+/// The lines changed in a file, all of it for a new file, or a file deleted,
+/// which a rule about its directory still asks about.
+@derive(Eq)
+pub enum Changed {
+    All
+    Lines { lines: Vec<u32> }
+    Deleted
+}
+
+/// What changed, by path.
+pub struct Changes {
+    by_path: std.Map<str, Changed> = std.Map.new()
+}
+
+/// Why the change couldn't be found.
+pub enum ChangeError {
+    Git { bad: GitError }
+    PathNotUtf8 { shown: str }
+    NoBaseBranch
+    GhNotRun { cause: std.sys.IoError }
+    GhFailed { said: str }
+}
+
+/// What the user is told.
+pub fn ChangeError.message(error: ChangeError) -> str {
+    match error {
+        .Git { bad } => bad.message(),
+        .PathNotUtf8 { shown } => "$shown changed, and judgelint can only read paths in UTF-8",
+        .NoBaseBranch => "Couldn't find the pull request's base branch",
+        .GhNotRun { cause } => "Couldn't run gh: ${cause.kind.message()}",
+        .GhFailed { said } => "gh pr view failed: $said",
+    }
+}
+
+/// CI variables that name a pull request's base branch, after JUDGELINT_BASE_BRANCH.
+priv const CI_BRANCH_VARIABLES: [str; 5] = [
+    "GITHUB_BASE_REF",
+    "CI_MERGE_REQUEST_TARGET_BRANCH_NAME",
+    "BUILDKITE_PULL_REQUEST_BASE_BRANCH",
+    "BITBUCKET_PR_DESTINATION_BRANCH",
+    "SYSTEM_PULLREQUEST_TARGETBRANCH",
+]
+
+/// What changed in `path`, if anything did.
+pub fn Changes.get(changes: Changes, path: str) -> Option<view Changed> {
+    changes.by_path.get_view_str(path)
+}
+
+/// Every changed path, sorted.
+pub fn Changes.paths(changes: Changes) -> Vec<str> {
+    let paths = changes.by_path.keys()
+    paths.sort()
+    paths
+}
+
+/// What git prints as text, with a stand-in for bytes that aren't UTF-8.
+priv fn git_text(git: Git, args: [str]) -> str needs { std.sys.Process } fails { ChangeError } {
+    let out = git.output(args) catch { bad => fail .Git { bad } }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Bytes as printable ASCII, the rest escaped.
+priv fn escape_ascii(bytes: [u8]) -> str {
+    let shown = std.bytes.Bytes.new()
+    for b in bytes {
+        match b {
+            '\t' => shown.push_str("\\t"),
+            '\r' => shown.push_str("\\r"),
+            '\n' => shown.push_str("\\n"),
+            '\\' => shown.push_str("\\\\"),
+            '\'' => shown.push_str("\\'"),
+            '"' => shown.push_str("\\\""),
+            _ if b >= 0x20 && b <= 0x7e => shown.push_byte(b),
+            _ => {
+                shown.push_str("\\x")
+                shown.push_hex(b.to_u64(), 2, .Lower)
+            },
+        }
+    }
+    shown.into_str_lossy()
+}
+
+/// git's NUL-separated list of paths, which must all be UTF-8: decoded with
+/// a stand-in for the bytes that aren't, a path could name another file, and
+/// the one that changed would go unread.
+pub fn utf8_paths(move out: Vec<u8>) -> str fails { ChangeError } {
+    if (try std.bytes.validate_utf8(out)) is .Ok(_) { return out.into_str() ?? "" }
+    let at = 0
+    while at < out.len() {
+        let end = std.bytes.find_byte(out, at, out.len(), 0)
+        if (try std.bytes.validate_utf8(out[at..end])) is .Err(_) { fail .PathNotUtf8 { shown: escape_ascii(out[at..end]) } }
+        at = end + 1
+    }
+    fail .PathNotUtf8 { shown: "" }
+}
+
+priv fn git_paths(git: Git, args: [str]) -> str needs { std.sys.Process } fails { ChangeError } {
+    utf8_paths(git.output(args) catch { bad => fail .Git { bad } })?
+}
+
+/// Adds what `git diff --name-status -z` lists: a deleted file as deleted,
+/// and a changed one with no lines in the diff, like one .gitattributes
+/// marks binary, as changed throughout.
+pub fn Changes.add_names(mut changes: Changes, names: str) {
+    let parts = names.split("\0")
+    let at: u64 = 0
+    while at + 1 < parts.len() {
+        if parts[at] == "D" {
+            changes.by_path.insert(parts[at + 1].clone(), .Deleted)
+        } else if !changes.by_path.contains_str(parts[at + 1]) {
+            changes.by_path.insert(parts[at + 1].clone(), .All)
+        }
+        at += 2
+    }
+}
+
+/// Every line changed since the merge base with `reference`: in its commits
+/// alone when `committed`, as a pull request is, or with uncommitted work
+/// and new files too.
+pub fn Changes.since(git: Git, reference: str, committed: bool) -> Changes needs { std.sys.Process } fails { ChangeError } {
+    check_ref(reference) catch { bad => fail .Git { bad } }
+    let base = git_text(git, ["merge-base", reference.clone(), "HEAD"])?.trim()
+    // A move is a deletion and an addition, and the prefixes are set, since
+    // a user's config can change both. No configured filter runs.
+    let lines: Vec<str> = ["diff", "-U0", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "--diff-filter=d"]
+    let names: Vec<str> = ["diff", "--name-status", "-z"]
+    for option in ["--no-renames", "--relative", "--no-ext-diff", "--no-textconv", base, if committed { "HEAD" } else { "" }] {
+        if !option.is_empty() {
+            lines.push(option.clone())
+            names.push(option.clone())
+        }
+    }
+    let changes = Changes.from_diff(git_text(git, lines)?)
+    changes.add_names(git_paths(git, names)?)
+    if !committed {
+        for path in git_paths(git, ["ls-files", "-z", "--others", "--exclude-standard"])?.split("\0") {
+            if !path.is_empty() { changes.by_path.insert(path.clone(), .All) }
+        }
+    }
+    changes
+}
+
+/// The number at `at` in `line` and where it ends, or none when no digit is
+/// there. One too large to hold is the largest there is.
+priv fn number_at(line: str, at: u64) -> Option<(u32, u64)> {
+    let end = line.skip_bytes(at, std.text.is_ascii_digit)
+    if end == at { return .None }
+    .Some((std.num.parse_u32(line[at..end]) ?? std.u32.MAX, end))
+}
+
+/// One side of a hunk header, after its sign: where it starts, how many
+/// lines it has, and where its text ends.
+priv fn hunk_side(line: str, at: u64) -> Option<(u32, u32, u64)> {
+    let (start, end) = number_at(line, at)?
+    if !line.matches_at(end, ",") { return .Some((start, 1, end)) }
+    let (count, after) = number_at(line, end + 1)?
+    .Some((start, count, after))
+}
+
+/// A hunk header's numbers: the lines removed, the first line added, and
+/// the lines added.
+priv fn hunk_of(line: str) -> Option<(u32, u32, u32)> {
+    if !line.starts_with("@@ -") { return .None }
+    let (_, removed, old_end) = hunk_side(line, 4)?
+    if !line.matches_at(old_end, " +") { return .None }
+    let (start, added, new_end) = hunk_side(line, old_end + 2)?
+    if !line.matches_at(new_end, " @@") { return .None }
+    .Some((removed, start, added))
+}
+
+/// A path as git prints it, where one with a tab, newline, quote or
+/// backslash is quoted with C escapes.
+priv fn unquote(text: str) -> str {
+    if text.len() < 2 || !text.starts_with("\"") || !text.ends_with("\"") { return text.clone() }
+    let inner = text[1..text.len() - 1]
+    let bytes = std.bytes.Bytes.with_capacity(inner.len())
+    let at = 0
+    while at < inner.len() {
+        let b = inner.byte(at)
+        at += 1
+        if b != '\\' {
+            bytes.push_byte(b)
+            continue
+        }
+        if at == inner.len() { break }
+        let escaped = inner.byte(at)
+        at += 1
+        match escaped {
+            _ if escaped >= '0' && escaped <= '7' => {
+                let value = escaped - '0'
+                let digits: u8 = 0
+                while digits < 2 && at < inner.len() && inner.byte(at) >= '0' && inner.byte(at) <= '7' {
+                    value = value.wrapping_mul(8).wrapping_add(inner.byte(at) - '0')
+                    at += 1
+                    digits += 1
+                }
+                bytes.push_byte(value)
+            },
+            't' => bytes.push_byte('\t'),
+            'n' => bytes.push_byte('\n'),
+            'r' => bytes.push_byte('\r'),
+            'a' => bytes.push_byte(7),
+            'b' => bytes.push_byte(8),
+            'f' => bytes.push_byte(12),
+            'v' => bytes.push_byte(11),
+            _ => bytes.push_byte(escaped),
+        }
+    }
+    bytes.into_str_lossy()
+}
+
+/// The file a `+++ ` header names, or none for a deleted one.
+priv fn target_of(header: str) -> Option<str> {
+    let end = header.len()
+    while end > 0 && header.byte(end - 1) == '\t' { end -= 1 }
+    let target: str = unquote(header[..end].clone())
+    if target == "/dev/null" { return .None }
+    .Some(target.strip_prefix("b/") ?? target)
+}
+
+/// Records the lines a hunk adds to `path`. A pure deletion marks the line
+/// above the gap, so it's still judged.
+priv fn Changes.add_hunk(mut changes: Changes, path: str, start: u32, added: u32) {
+    let first = if added == 0 { std.num.max(start, 1) } else { start }
+    let end = first.saturating_add(std.num.max(added, 1))
+    let lines: Vec<u32> = match changes.by_path.remove(path) {
+        .Some(.Lines { lines }) => lines,
+        _ => [],
+    }
+    for line in first..end { lines.push(line) }
+    changes.by_path.insert(path.clone(), .Lines { lines })
+}
+
+/// The changed lines in `git diff -U0` output. A file's name is read only
+/// from its header, never from inside a hunk, where an added line could
+/// look like one.
+pub fn Changes.from_diff(diff: str) -> Changes {
+    let changes = Changes {}
+    let path: Option<str> = .None
+    // The current hunk's lines still to come, removed and added.
+    let removed: u32 = 0
+    let added: u32 = 0
+    for line in std.text.lines_views(diff) {
+        if removed > 0 || added > 0 {
+            let sign = if line.is_empty() { 0 } else { line.byte(0) }
+            if sign == '-' || sign == ' ' { removed = removed.saturating_sub(1) }
+            if sign == '+' || sign == ' ' { added = added.saturating_sub(1) }
+            continue
+        }
+        if line.starts_with("diff --git ") {
+            path = .None
+        } else if line.starts_with("+++ ") {
+            path = target_of(line[4..])
+        } else if hunk_of(line) is .Some((gone, start, new)) {
+            removed = gone
+            added = new
+            if path is .Some(named) { changes.add_hunk(named, start, new) }
+        }
+    }
+    changes
+}
+
+/// The branch a CI variable names, if it names one. Buildkite sets "false"
+/// outside a pull request; Azure names a full ref.
+priv fn branch_named(variable: str) -> Option<str> needs { std.sys.Env } {
+    let value = std.sys.Env.var(variable)?
+    let branch = value.strip_prefix("refs/heads/") ?? value
+    if branch.is_empty() || branch == "false" { .None } else { .Some(branch) }
+}
+
+/// The branch a GitHub pull request targets, from its event. For a stacked
+/// pull request, GITHUB_BASE_REF is the branch the whole stack targets.
+priv fn github_event_base() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let path = std.sys.Env.var("GITHUB_EVENT_PATH")?
+    let read: Option<Vec<u8>> = try std.sys.Fs.read(path)
+    let event = read?
+    let named = member(member(member(.Some(std.json.Cursor.new(event)), "pull_request"), "base"), "ref")?
+    let branch: Option<str> = try named.as_str()
+    branch.filter(|b| !b.is_empty())
+}
+
+/// The parents a commit names in its header.
+priv fn parents_of(commit: str) -> Vec<str> {
+    let parents: Vec<str> = []
+    for line in std.text.lines_views(commit) {
+        if line.is_empty() { break }
+        if line.starts_with("parent ") { parents.push(line[7..].clone()) }
+    }
+    parents
+}
+
+/// When HEAD is the merge commit GitHub made for this pull request run, its
+/// first parent: the base branch, or for a stacked pull request, the merge
+/// commit of the one below. Comparing with it gives the pull request's own
+/// changes without the history; a checkout one commit deep fetches one more.
+/// A merge the pull request committed itself isn't GitHub's: comparing with
+/// its parent would read the config from the pull request.
+priv fn github_merge_parent(git: Git) -> Option<str> needs { std.sys.Env, std.sys.Process } fails { ChangeError } {
+    let reference = std.sys.Env.var("GITHUB_REF") ?? ""
+    let number = (reference.strip_prefix("refs/pull/") ?? "").strip_suffix("/merge") ?? ""
+    let is_number = !number.is_empty() && number.skip_bytes(0, std.text.is_ascii_digit) == number.len()
+    if (std.sys.Env.var("GITHUB_EVENT_NAME") ?? "") != "pull_request" || !is_number { return .None }
+    let head = std.sys.Env.var("GITHUB_SHA") ?? ""
+    if git_text(git, ["rev-parse", "HEAD"])?.trim() != head { return .None }
+    // Read from the commit itself, since a shallow checkout lacks the parents.
+    let parents = parents_of(git_text(git, ["cat-file", "commit", "HEAD"])?)
+    if parents.len() != 2 { return .None }
+    let first = parents[0].clone()
+    check_ref(first) catch { bad => fail .Git { bad } }
+    if !git.succeeds(["cat-file", "-e", "$first^{commit}"]) {
+        // Two deep from HEAD, so HEAD has its parents, not only the commit.
+        git.output(["fetch", "--no-tags", "--quiet", "--depth=2", "origin", head]) catch { bad => fail .Git { bad } }
+    }
+    .Some(first)
+}
+
+/// The base branch of the current branch's pull request, from the gh CLI.
+priv fn gh_base_branch() -> str needs { std.sys.Process } fails { ChangeError } {
+    let command = std.sys.command("gh")
+    command.args = ["pr", "view", "--json", "baseRefName", "-q", ".baseRefName"]
+    let ran = std.sys.run_bytes(command, 0) catch { cause => fail .GhNotRun { cause } }
+    if !(ran.status is .Code { code } && code == 0) { fail .GhFailed { said: first_line(ran.stderr) } }
+    std.text.from_utf8_lossy(ran.stdout).trim()
+}
+
+/// What the pull request is compared with. On GitHub Actions' own checkout
+/// of a pull request, that's the first parent of GitHub's merge commit.
+/// Otherwise it's the base branch, fetched, as origin/<branch>: from
+/// JUDGELINT_BASE_BRANCH, then GitHub Actions, GitLab, Buildkite, Bitbucket,
+/// or Azure Pipelines, then the gh CLI.
+pub fn pr_base(git: Git) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { ChangeError } {
+    let chosen = branch_named("JUDGELINT_BASE_BRANCH")
+    if chosen is .None && github_merge_parent(git)? is .Some(parent) { return parent }
+    let from_ci = if chosen is .Some(_) { chosen } else { github_event_base() }
+    for variable in CI_BRANCH_VARIABLES {
+        if from_ci is .None { from_ci = branch_named(variable) }
+    }
+    let branch = from_ci ?? gh_base_branch()?
+    if branch.is_empty() { fail .NoBaseBranch }
+    check_ref(branch) catch { bad => fail .Git { bad } }
+    git.output(["fetch", "--no-tags", "--quiet", "origin", branch.clone()]) catch { bad => fail .Git { bad } }
+    "origin/$branch"
+}
