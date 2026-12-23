@@ -139,6 +139,7 @@ pub fn Auth.parse(text: str) -> Auth fails { ConfigError } {
 }
 
 /// A header an endpoint is sent with every request.
+@derive(Eq)
 pub struct ExtraHeader {
     name: str
     value: str

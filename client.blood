@@ -1,0 +1,272 @@
+/// One model (an Endpoint) as it's asked over HTTP: where its requests go,
+/// what they carry, and what its failures mean.
+namespace judgelint
+
+pub const RETRY_STATUSES: [u16; 7] = [408, 429, 500, 502, 503, 504, 529]
+/// Answers are a few kilobytes; anything near this is something else.
+pub const MAX_RESPONSE_BYTES: u64 = 4 << 20
+
+/// Why a model can't be asked, or didn't answer.
+pub enum AskError {
+    NeedsSetting { provider: str, setting: str }
+    NeedsModel { provider: str }
+    NotUrl { shown: str }
+    PlainHttp { shown: str }
+    NoKey { variable: str, provider: str }
+    Unset { unset: Unset }
+    BadKey { label: str }
+    BadHeader { name: str, label: str }
+    NotJson { label: str, start: str }
+    Status { label: str, code: u16, detail: str }
+    Unreachable { label: str, url: str, cause: str }
+    Answer { bad: BadAnswer }
+}
+
+/// What the user is told.
+pub fn AskError.message(error: AskError) -> str {
+    match error {
+        .NeedsSetting { provider, setting } => "Provider $provider needs $setting in .judgelint.yml",
+        .NeedsModel { provider } => "Provider $provider needs a model in .judgelint.yml",
+        .NotUrl { shown } => "$shown isn't a URL",
+        .PlainHttp { shown } => "$shown isn't https; judgelint sends code and keys over plain http only to localhost",
+        .NoKey { variable, provider } => "Set $variable to your $provider API key",
+        .Unset { unset } => unset.message(),
+        .BadKey { label } => "$label's key can't go in a header",
+        .BadHeader { name, label } => "headers: $name can't go in a request to $label",
+        .NotJson { label, start } => "$label answered with something other than JSON: $start",
+        .Status { label, code, detail } => "$label answered $code: $detail",
+        .Unreachable { label, url, cause } => "Couldn't reach $label at $url: $cause",
+        .Answer { bad } => bad.message(),
+    }
+}
+
+/// Code and keys go over https, except to this machine. `shown` is the URL
+/// as configured, for the error.
+priv fn refuse_plain_http(url: str, shown: str) fails { AskError } {
+    let parsed = std.url.parse(url) catch { std.Malformed { .. } => fail .NotUrl { shown: shown.clone() } }
+    if parsed.scheme.eq_ignore_ascii_case("http") && !is_local(url) { fail .PlainHttp { shown: shown.clone() } }
+}
+
+/// One model, ready to be asked.
+pub struct Client {
+    endpoint: Endpoint
+    /// The request body's length without the state or questions.
+    priv base_len: u64
+    /// Whether the state is in the body: provider_options can replace it.
+    priv has_state: bool
+}
+
+/// A client for `endpoint`, which must say where its model is and which it is.
+pub fn Client.new(move endpoint: Endpoint) -> Client fails { AskError } {
+    let provider = endpoint.provider.clone()
+    let base = endpoint.api_base.clone() ?? ""
+    if base.is_empty() {
+        fail .NeedsSetting { provider, setting: endpoint.needs.clone() ?? "api_base" }
+    }
+    // llama.cpp serves one model and doesn't need its name; nothing else can guess it.
+    if (endpoint.model.clone() ?? "").is_empty() && provider != "llamacpp" { fail .NeedsModel { provider } }
+    if !base.contains("$${") { refuse_plain_http(base, base)? }
+    let protocol = endpoint.protocol
+    let empty = std.bytes.Bytes.new()
+    protocol.push_payload(mut empty, endpoint.model, "\"\"", [], [], endpoint.provider_options)
+    let has_state = !endpoint.provider_options.any({ option => option.name == protocol.state_key() })
+    let base_len = if has_state { empty.len() - 2 } else { empty.len() }
+    Client { endpoint, base_len, has_state }
+}
+
+/// A conservative token count for code: three bytes a token. `state_len` is
+/// the length of the state's JSON in this client's protocol.
+pub fn Client.tokens(client: Client, state_len: u64) -> u64 {
+    (client.base_len + if client.has_state { state_len } else { 0 }) / 3
+}
+
+/// Fails when the model's key isn't set. Called before the first request, so
+/// a run the cache answers needs no key.
+pub fn Client.check_key(client: Client) needs { std.sys.Env } fails { AskError } {
+    let variable = client.endpoint.api_key_env.clone() ?? ""
+    if client.endpoint.auth != .None && !variable.is_empty() && client.endpoint.api_key().is_none() {
+        fail .NoKey { variable, provider: client.endpoint.provider.clone() }
+    }
+}
+
+/// `base` and `path` with one slash between them.
+priv fn join_url(base: str, path: str) -> str {
+    let end = base.len()
+    while end > 0 && base.byte(end - 1) == '/' { end -= 1 }
+    let start = path.skip_bytes(0, { b => b == '/' })
+    "${base[..end]}/${path[start..]}"
+}
+
+/// The URL as configured, before a variable is filled in, so errors don't
+/// print what the environment holds.
+pub fn Client.shown_url(client: Client) -> str {
+    join_url(client.endpoint.api_base.clone() ?? "", client.endpoint.path)
+}
+
+/// Where requests go, with the environment's variables filled in.
+pub fn Client.url(client: Client) -> str needs { std.sys.Env } fails { AskError } {
+    let base = expand_env(client.endpoint.api_base.clone() ?? "") catch { unset => fail .Unset { unset } }
+    let written = expand_env(client.endpoint.path) catch { unset => fail .Unset { unset } }
+    let path = written.replace("{model}", client.endpoint.model.clone() ?? "")
+    let url = join_url(base, path)
+    refuse_plain_http(url, client.shown_url())?
+    url
+}
+
+/// The endpoint's own headers, with the environment's variables filled in.
+priv fn Client.own_headers(client: Client) -> Vec<ExtraHeader> needs { std.sys.Env } fails { AskError } {
+    let headers = Vec.with_capacity<ExtraHeader>(client.endpoint.headers.len())
+    for header in client.endpoint.headers {
+        let value = expand_env(header.value) catch { unset => fail .Unset { unset } }
+        headers.push(ExtraHeader { name: header.name.clone(), value })
+    }
+    headers
+}
+
+/// What the model's answers are cached under. Asked any way but the preset's,
+/// that includes the address and headers the variables resolve to, the
+/// headers as a digest, so a variable pointing somewhere else asks again.
+pub fn Client.cache_label(client: Client) -> str needs { std.sys.Env } fails { AskError } {
+    if client.endpoint.as_preset { return client.endpoint.cache_label.clone() }
+    let pairs = std.bytes.Bytes.new()
+    pairs.push_byte('[')
+    for header in client.own_headers()? {
+        if pairs.len() > 1 { pairs.push_byte(',') }
+        pairs.push_byte('[')
+        std.json.push_str(mut pairs, header.name)
+        pairs.push_byte(',')
+        std.json.push_str(mut pairs, header.value)
+        pairs.push_byte(']')
+    }
+    pairs.push_byte(']')
+    "${client.endpoint.cache_label} ${client.url()?} ${std.enc.hex_32(std.crypto.sha256(pairs))}"
+}
+
+/// A client's request without its body: where it goes and the headers it carries.
+pub struct Target {
+    priv request: http.ClientRequest
+}
+
+/// The header that carries the key, when the endpoint takes one and it's set.
+pub fn Client.key_header(client: Client) -> Option<ExtraHeader> needs { std.sys.Env } {
+    let key = client.endpoint.api_key()?
+    match client.endpoint.auth {
+        .None => .None,
+        .Bearer => .Some(ExtraHeader { name: "authorization", value: "Bearer $key" }),
+        .Basic => {
+            let encoded = std.enc.base64_str("token:$key", .Standard)
+            .Some(ExtraHeader { name: "authorization", value: "Basic $encoded" })
+        },
+        .Header { name } => .Some(ExtraHeader { name: name.clone(), value: key }),
+    }
+}
+
+/// Where this client's requests go and the headers they carry: the key,
+/// then the endpoint's own, with the environment's variables filled in.
+pub fn Client.target(client: Client) -> Target needs { std.sys.Env } fails { AskError } {
+    let label = client.endpoint.label()
+    let timeout = http.ClientTimeout {
+        connect_ms: TIMEOUT_SECONDS * 1000,
+        headers_ms: TIMEOUT_SECONDS * 1000,
+        total_ms: 2 * TIMEOUT_SECONDS * 1000,
+        idle_ms: TIMEOUT_SECONDS * 1000,
+    }
+    let request = http.ClientRequest.post(client.url()?).with_timeout(timeout).with_max_response_bytes(MAX_RESPONSE_BYTES)
+    if client.key_header() is .Some(header) {
+        request = request.with_header(header.name, header.value) catch { _ => fail .BadKey { label } }
+    }
+    let headers: Vec<ExtraHeader> = [
+        ExtraHeader { name: "Content-Type", value: "application/json" },
+        ExtraHeader { name: "Accept", value: "application/json" },
+    ]
+    for header in move client.own_headers()? { headers.push(header) }
+    for header in move headers {
+        request = request.with_header(header.name, header.value) catch { _ => fail .BadHeader { name: header.name, label } }
+    }
+    Target { request }
+}
+
+/// A request carrying `body` to the target.
+pub fn Target.with_body(target: Target, move body: Vec<u8>) -> http.ClientRequest {
+    target.request.clone().with_bytes_body(move body)
+}
+
+/// The start of a response that isn't what was expected.
+pub fn first_bytes(bytes: [u8]) -> str {
+    std.text.from_utf8_lossy(bytes[..std.num.min(bytes.len, 200)])
+}
+
+/// The message in an error's detail: text, a {message} or {msg}, or a list
+/// of them.
+priv fn detail_message(detail: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    match detail.kind()? {
+        .Str => {
+            let text = detail.as_str()?
+            if text.is_empty() { .None } else { .Some(text) }
+        },
+        .Object => {
+            let inner = detail.get_field("message")? ?? detail.get_field("msg")? ?? return .None
+            detail_message(inner)?
+        },
+        .Array => {
+            let found: Vec<str> = []
+            let items = detail
+            while items.next_elem()? is .Some(item) {
+                if detail_message(item)? is .Some(text) { found.push(text) }
+            }
+            if found.is_empty() { .None } else { .Some(std.text.join(found, "; ")) }
+        },
+        .Null | .Bool | .Number => .None,
+    }
+}
+
+/// Whether a member of an error body says something: it isn't null or false.
+priv fn is_present(value: std.json.Cursor) -> bool fails { std.json.Bad } {
+    match value.kind()? {
+        .Null => false,
+        .Bool => value.as_bool()?,
+        .Str | .Number | .Array | .Object => true,
+    }
+}
+
+priv fn detail_of(body: [u8]) -> Option<str> fails { std.json.Bad } {
+    let root = std.json.Cursor.new(body)
+    let whole = root
+    whole.skip_value()?
+    if !whole.at_end() || root.kind()? != .Object { return .None }
+    for name in ["detail", "error", "errors", "message"] {
+        let value = root.get_field(name)? ?? continue
+        if !is_present(value)? { continue }
+        let said = detail_message(value)? ?? return .None
+        return .Some(first_chars(said, 300))
+    }
+    .None
+}
+
+/// The error message, whichever of the shapes providers use: TypeSafe's
+/// detail (a string, {message}, or a validation list), OpenAI's
+/// {error: {message}}, Cloudflare's errors list, or a bare message.
+pub fn error_detail(body: [u8]) -> str {
+    let found: Option<Option<str>> = try detail_of(body)
+    (found ?? .None) ?? first_bytes(body)
+}
+
+/// Whether `body` is one JSON value and nothing more.
+pub fn is_json(body: [u8]) -> bool {
+    let whole = std.json.Cursor.new(body)
+    let read = try whole.skip_value()
+    read is .Ok(_) && whole.at_end()
+}
+
+/// The object the answers are in. Cloudflare wraps them as
+/// {result: {...}, success, errors}.
+pub fn answers_object(body: [u8]) -> [u8] {
+    let root = std.json.Cursor.new(body)
+    let inner: Option<[u8]> = try {
+        if root.kind()? != .Object || root.get_field("answers")?.is_some() { return body }
+        let result = root.get_field("result")? ?? return body
+        if result.kind()? != .Object || result.get_field("answers")?.is_none() { return body }
+        result.raw()?
+    }
+    inner ?? body
+}

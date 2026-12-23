@@ -1,0 +1,158 @@
+/// Tests for how a model is addressed and what its errors say.
+namespace judgelint
+
+/// The client for the one model `yaml` configures.
+priv fn client_of(yaml: str) -> Client needs { std.sys.Env } fails { ConfigError, AskError } {
+    let config = Config.parse(.Some("models:\n$yaml"), ".judgelint.yml", .None)?
+    Client.new(config.models[0].clone())?
+}
+
+priv fn unwrapped(body: str) -> str {
+    std.text.from_utf8_lossy(answers_object(body))
+}
+
+/// What making a client for the one model `yaml` configures says is wrong.
+priv fn client_error(yaml: str) -> str needs { std.sys.Env } fails { ConfigError } {
+    let config = Config.parse(.Some("models:\n$yaml"), ".judgelint.yml", .None)?
+    let made = try Client.new(config.models[0].clone())
+    match made {
+        .Ok(made) => "no error for ${made.endpoint.label()}",
+        .Err(bad) => bad.message(),
+    }
+}
+
+// Error bodies from TypeSafe, Celeris, OpenAI, OpenRouter, and Cloudflare,
+// plus Vercel's and the local proxies' shapes.
+test "details" {
+    assert error_detail("{\"detail\":{\"error_type\":\"authentication_error\",\"message\":\"Cannot authenticate.\"}}") == "Cannot authenticate."
+    assert error_detail("{\"detail\":[{\"loc\":[\"body\",\"bogus\"],\"msg\":\"unknown field\",\"type\":\"value_error\"}]}") == "unknown field"
+    assert error_detail("{\"detail\":[{\"msg\":\"a\"},{\"msg\":\"b\"}]}") == "a; b"
+    assert error_detail("{\"detail\":\"bad key\"}") == "bad key"
+    assert error_detail("{\"error\":{\"message\":\"The model `nope` does not exist.\",\"type\":\"invalid_request_error\"}}")
+        == "The model `nope` does not exist."
+    assert error_detail("{\"error\":{\"message\":\"Model nope/nope does not exist\",\"code\":400}}") == "Model nope/nope does not exist"
+    assert error_detail("{\"errors\":[{\"message\":\"AiError: Bad input\",\"code\":5006}],\"success\":false,\"result\":{}}")
+        == "AiError: Bad input"
+    assert error_detail("{\"message\":\"Unauthorized\",\"error_type\":\"auth\"}") == "Unauthorized"
+    assert error_detail("{\"error\":\"invalid model\"}") == "invalid model"
+    assert error_detail("<html>Bad Gateway</html>") == "<html>Bad Gateway</html>"
+    // The first member that says something is the one read, and nothing else.
+    assert error_detail("{\"detail\":null,\"error\":false,\"message\":\"m\"}") == "m"
+    assert error_detail("{\"detail\":7,\"message\":\"m\"}") == "{\"detail\":7,\"message\":\"m\"}"
+    assert error_detail("{\"detail\":\"x\"} trailing") == "{\"detail\":\"x\"} trailing"
+}
+
+test "says what a preset still needs" {
+    provide { std.sys.Env.Test } {
+        assert client_error("  - provider: foundry\n    model: m")?.contains("foundry needs api_base (your Foundry resource endpoint)")
+        assert client_error("  - provider: ollama")?.contains("ollama needs a model")
+        assert client_error("  - provider: acme\n    model: m")?.contains("acme needs api_base")
+    }
+}
+
+// Every preset resolves to the endpoint its provider documents.
+test "preset URLs" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("CLOUDFLARE_ACCOUNT_ID", "acct")
+        let expected = [
+            ("typesafe", "https://api.typesafe.ai/v1/systemone"),
+            ("openrouter", "https://openrouter.ai/api/v1/systemone"),
+            ("celeris", "https://inference.celeris.ai/celeris-1-decision/v1/systemone"),
+            ("cloudflare", "https://api.cloudflare.com/client/v4/accounts/acct/ai/run/@cf/cloudflare/clef"),
+            ("openai", "https://api.openai.com/v1/decisions"),
+            ("perplexity", "https://api.perplexity.ai/v1/decisions"),
+            ("vercel", "https://ai-gateway.vercel.sh/typesafe/v1/systemone"),
+            ("digitalocean", "https://inference.do-ai.run/v1/systemone"),
+            ("upstage", "https://api.upstage.ai/v1/systemone"),
+            ("hanzo", "https://api.hanzo.ai/v1/decisions"),
+            ("foundry", "https://example.services.ai.azure.com/providers/microsoft/v1/systemone"),
+            ("databricks", "https://example.cloud.databricks.com/ai-gateway/typesafe/v1/systemone"),
+            ("ollama", "http://localhost:11434/v1/systemone"),
+            ("llamacpp", "http://localhost:8080/v1/systemone"),
+            ("vllm", "http://localhost:8000/v1/systemone"),
+            ("litellm", "http://localhost:4000/v1/systemone"),
+        ]
+        assert [p.name.clone() for p in presets()] == [name.clone() for (name, _) in expected]
+        for (provider, url) in expected {
+            let entry = "  - provider: $provider\n"
+            if provider == "foundry" { entry.push("    api_base: https://example.services.ai.azure.com\n") }
+            if provider == "databricks" { entry.push("    api_base: https://example.cloud.databricks.com\n") }
+            if (Preset.find(provider) ?? Preset { name: "" }).model.is_none() { entry.push("    model: m\n") }
+            assert client_of(entry)?.url()? == url
+        }
+    }
+}
+
+test "plain http only to this machine" {
+    provide { std.sys.Env.Test } {
+        assert client_error("  - api_base: http://127.0.0.1:9/v1\n    model: m")?.starts_with("no error")
+        assert client_error("  - api_base: https://api.example.com/v1\n    model: m")?.starts_with("no error")
+        assert client_error("  - api_base: HTTP://api.example.com/v1\n    model: m")?.contains("isn't https")
+        assert client_error("  - api_base: http://127.example.com/v1\n    model: m")?.contains("isn't https")
+        assert client_error("  - api_base: \"not a url\"\n    model: m")? == "not a url isn't a URL"
+        // The error shows the address as configured, not what the environment holds.
+        std.sys.Env.Test.set("KEY", "key-123")
+        let client = client_of("  - api_base: http://api.example.com/$${KEY}\n    model: m")?
+        let refused = try client.url()
+        assert refused is .Err(bad) && bad.message().contains("$${KEY}") && !bad.message().contains("key-123")
+    }
+}
+
+test "the key goes in the header its endpoint takes, and an unset variable is an error" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("TEST_KEY", "secret")
+        let base = "  - api_base: https://judge.example\n    model: m\n    api_key_env: TEST_KEY\n"
+        let bearer = client_of(base)?
+        assert bearer.key_header() == .Some(ExtraHeader { name: "authorization", value: "Bearer secret" })
+        let basic = client_of("$base    auth: basic\n")?
+        assert basic.key_header() == .Some(ExtraHeader { name: "authorization", value: "Basic dG9rZW46c2VjcmV0" })
+        let named = client_of("$base    auth: header:api-key\n")?
+        assert named.key_header() == .Some(ExtraHeader { name: "api-key", value: "secret" })
+        assert client_of("$base    auth: none\n")?.key_header() == .None
+
+        let unset = client_of("$base    headers:\n      X-Backend: $${JUDGELINT_TEST_UNSET}\n")?
+        let target = try unset.target()
+        assert target is .Err(bad) && bad.message().contains("Set JUDGELINT_TEST_UNSET")
+
+        std.sys.Env.Test.set("TEST_KEY", "two\nlines")
+        let broken = try bearer.target()
+        assert broken is .Err(bad) && bad.message() == "custom:m's key can't go in a header"
+        std.sys.Env.Test.unset("TEST_KEY")
+        let missing = try bearer.check_key()
+        assert missing is .Err(bad) && bad.message() == "Set TEST_KEY to your custom API key"
+    }
+}
+
+test "a custom endpoint is cached by where and how it is asked" {
+    provide { std.sys.Env.Test } {
+        // A preset by its model alone.
+        assert client_of("  - typesafe")?.cache_label()? == "typesafe/jev-latest"
+        let custom = "  - api_base: https://judge.example\n    model: m\n"
+        let plain = client_of(custom)?.cache_label()?
+        assert plain.contains("https://judge.example/v1/systemone")
+        // No headers: the digest of an empty list.
+        assert plain.ends_with(" ${std.enc.hex_32(std.crypto.sha256("[]"))}")
+        let a = client_of("$custom    headers:\n      X-Backend: a\n")?.cache_label()?
+        let b = client_of("$custom    headers:\n      X-Backend: b\n")?.cache_label()?
+        assert a != b
+        assert a.ends_with(" ${std.enc.hex_32(std.crypto.sha256("[[\"X-Backend\",\"a\"]]"))}")
+    }
+}
+
+test "tokens are three bytes each, counted over the body the model gets" {
+    provide { std.sys.Env.Test } {
+        // {"state":"","questions":{},"model":"jev-latest"} without the state's two quotes.
+        let typesafe = client_of("  - typesafe")?
+        assert typesafe.tokens(0) == 46 / 3
+        assert typesafe.tokens(300) == 346 / 3
+        let replaced = client_of("  - provider: typesafe\n    provider_options:\n      state: fixed\n")?
+        assert replaced.tokens(300) == replaced.tokens(0)
+    }
+}
+
+test "the answers may be wrapped in a result" {
+    assert unwrapped("{\"result\":{\"answers\":{}},\"success\":true}") == "{\"answers\":{}}"
+    assert unwrapped("{\"answers\":{},\"result\":{\"answers\":1}}") == "{\"answers\":{},\"result\":{\"answers\":1}}"
+    assert unwrapped("{\"result\":[]}") == "{\"result\":[]}"
+    assert is_json(" {\"a\": [1, 2]} ") && !is_json("{\"a\": 1} x") && !is_json("<html>")
+}
