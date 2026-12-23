@@ -1,0 +1,222 @@
+/// Tests for the cache file.
+namespace judgelint
+
+priv const TEST_CACHE: str = "/project/.judgelint/cache.bin"
+
+/// What a newly opened cache at `path` holds under `key`.
+priv fn saved(path: str, key: [u8]) -> Option<Vec<f64>> needs { std.sys.Fs } fails { CacheError } {
+    let cache = Cache.open(.Some(path.clone()))?
+    defer Cache.close(move cache)
+    let values: Vec<f64> = []
+    if cache.get_into(key, mut values) { .Some(values) } else { .None }
+}
+
+/// Puts `values` under `key` in the cache at `path`, in a run of its own.
+priv fn save(path: str, key: [u8], values: [f64]) needs { std.sys.Fs } fails { CacheError } {
+    let cache = Cache.open(.Some(path.clone()))?
+    defer Cache.close(move cache)
+    cache.put(key, values)?
+    cache.flush()?
+}
+
+/// A key of sevens that ends in `last`.
+priv fn alike(last: u8) -> [u8; 32] {
+    let key: [u8; 32] = [7; 32]
+    key[31] = last
+    key
+}
+
+test "stores, reads and replaces" {
+    provide { std.sys.MemFs } {
+        let a = Cache.key("q", "s", "m")
+        let b = Cache.key("q2", "s", "m")
+        {
+            let cache = Cache.open(.Some(TEST_CACHE))?
+            defer Cache.close(move cache)
+            cache.put(a, [0.9])?
+            cache.put(b, [0.1, 0.2, 0.7])?
+            cache.flush()?
+        }
+        assert saved(TEST_CACHE, a)? == .Some([0.9])
+        assert saved(TEST_CACHE, b)? == .Some([0.1, 0.2, 0.7])
+        save(TEST_CACHE, a, [0.3])?
+        // A torn record at the end is dropped.
+        {
+            let file = std.sys.Fs.open(TEST_CACHE, .Append)?
+            defer std.sys.Fs.close_quiet(move file)
+            std.sys.Fs.write_all(file, [1, 2, 3])?
+        }
+        assert saved(TEST_CACHE, a)? == .Some([0.3])
+        assert saved(TEST_CACHE, b)? == .Some([0.1, 0.2, 0.7])
+        save(TEST_CACHE, b, [0.5])?
+        assert saved(TEST_CACHE, b)? == .Some([0.5])
+        assert saved(TEST_CACHE, a)? == .Some([0.3])
+    }
+}
+
+test "the file is a header and a record for each answer" {
+    provide { std.sys.MemFs } {
+        let key = Cache.key("q", "s", "m")
+        save(TEST_CACHE, key, [0.5, 1.0])?
+        let expected = std.bytes.Bytes.new()
+        expected.push_str("jlcache1")
+        expected.push_bytes(key)
+        expected.push_bytes([2, 0, 0, 0])
+        expected.push_bytes([0, 0, 0, 0, 0, 0, 0xe0, 0x3f])
+        expected.push_bytes([0, 0, 0, 0, 0, 0, 0xf0, 0x3f])
+        assert std.sys.Fs.read(TEST_CACHE)? == expected.into_vec()
+        assert std.enc.hex_32(key) == std.enc.hex_32(std.crypto.sha256("q:s:m"))
+    }
+}
+
+test "runs that share a cache keep each other's answers" {
+    provide { std.sys.MemFs } {
+        let a = Cache.key("a", "s", "m")
+        let b = Cache.key("b", "s", "m")
+        let c = Cache.key("c", "s", "m")
+        {
+            let first = Cache.open(.Some(TEST_CACHE))?
+            defer Cache.close(move first)
+            let second = Cache.open(.Some(TEST_CACHE))?
+            defer Cache.close(move second)
+            first.put(a, [0.1])?
+            first.flush()?
+            second.put(b, [0.2])?
+            second.flush()?
+            let third = Cache.open(.Some(TEST_CACHE))?
+            defer Cache.close(move third)
+            first.put(c, [0.3])?
+            first.flush()?
+        }
+        assert saved(TEST_CACHE, a)? == .Some([0.1])
+        assert saved(TEST_CACHE, b)? == .Some([0.2])
+        assert saved(TEST_CACHE, c)? == .Some([0.3])
+    }
+}
+
+test "the key is the question, state and model" {
+    let keys = [Cache.key("q", "s", "m"), Cache.key("q2", "s", "m"), Cache.key("q", "s2", "m"), Cache.key("q", "s", "m2")]
+    for i in 0..keys.len() {
+        for j in i + 1..keys.len() { assert keys[i] != keys[j] }
+    }
+    assert Cache.key("q", "s", "m") == keys[0]
+}
+
+test "misses and keys that start alike" {
+    provide { std.sys.MemFs } {
+        // Nothing saved yet.
+        assert saved(TEST_CACHE, alike(1))? == .None
+        {
+            let cache = Cache.open(.Some(TEST_CACHE))?
+            defer Cache.close(move cache)
+            for last in [1u8, 5, 9] { cache.put(alike(last), [last.to_f64()])? }
+            cache.flush()?
+        }
+        for last in [1u8, 5, 9] { assert saved(TEST_CACHE, alike(last))? == .Some([last.to_f64()]) }
+        assert saved(TEST_CACHE, alike(3))? == .None
+        assert saved(TEST_CACHE, Cache.key("q", "s", "m"))? == .None
+    }
+}
+
+test "the latest answer wins across saves" {
+    provide { std.sys.MemFs } {
+        let a = Cache.key("a", "s", "m")
+        let b = Cache.key("b", "s", "m")
+        let c = Cache.key("c", "s", "m")
+        {
+            let cache = Cache.open(.Some(TEST_CACHE))?
+            defer Cache.close(move cache)
+            cache.put(b, [0.25])?
+            cache.put(a, [0.5])?
+            cache.put(b, [0.75])?
+            cache.flush()?
+            // A saved cache can take more answers.
+            cache.put(c, [1.0])?
+            cache.flush()?
+        }
+        assert saved(TEST_CACHE, a)? == .Some([0.5])
+        assert saved(TEST_CACHE, b)? == .Some([0.75])
+        assert saved(TEST_CACHE, c)? == .Some([1.0])
+    }
+}
+
+test "many answers over two runs" {
+    provide { std.sys.MemFs } {
+        {
+            let cache = Cache.open(.Some(TEST_CACHE))?
+            defer Cache.close(move cache)
+            for i in 0..300 { cache.put(Cache.key("$i", "s", "m"), [i.to_f64()])? }
+            cache.flush()?
+        }
+        {
+            // The second run replaces every tenth answer and adds 700.
+            let cache = Cache.open(.Some(TEST_CACHE))?
+            defer Cache.close(move cache)
+            for i in 0..1000 {
+                if i >= 300 || i % 10 == 0 { cache.put(Cache.key("$i", "s", "m"), [i.to_f64(), 1.0])? }
+            }
+            cache.flush()?
+        }
+        let cache = Cache.open(.Some(TEST_CACHE))?
+        defer Cache.close(move cache)
+        let values: Vec<f64> = []
+        for i in 0..1000 {
+            assert cache.get_into(Cache.key("$i", "s", "m"), mut values)
+            let expected: Vec<f64> = if i < 300 && i % 10 != 0 { [i.to_f64()] } else { [i.to_f64(), 1.0] }
+            assert values == expected
+        }
+    }
+}
+
+test "a file that isn't a cache is an error" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/cache.bin", b"{not json")?
+        let opened = try saved("/cache.bin", Cache.key("q", "s", "m"))
+        assert opened is .Err(bad) && bad.message().contains("delete it")
+        // It's left as it was.
+        assert std.sys.Fs.read_text("/cache.bin")? == "{not json"
+
+        // An empty file is an empty cache.
+        std.sys.Fs.write("/empty.bin", [])?
+        save("/empty.bin", Cache.key("q", "s", "m"), [0.5])?
+        assert saved("/empty.bin", Cache.key("q", "s", "m"))? == .Some([0.5])
+    }
+}
+
+test "a cache that is a link is an error" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/dir")?
+        std.sys.Fs.write("/dir/elsewhere.bin", [])?
+        std.sys.Fs.symlink("/dir/elsewhere.bin", "/dir/cache.bin")?
+        let opened = try saved("/dir/cache.bin", alike(1))
+        assert opened is .Err(.Link { path }) && path == "/dir/cache.bin"
+        std.sys.Fs.symlink("/dir", "/linked")?
+        let opened = try saved("/linked/cache.bin", alike(1))
+        assert opened is .Err(bad) && bad.message().contains("/linked is a link")
+    }
+}
+
+test "without a path nothing is kept" {
+    provide { std.sys.MemFs } {
+        let cache = Cache.open(.None)?
+        defer Cache.close(move cache)
+        cache.put(alike(1), [0.5])?
+        cache.flush()?
+        let values: Vec<f64> = []
+        assert !cache.get_into(alike(1), mut values)
+        assert std.sys.Fs.list("/")?.is_empty()
+    }
+}
+
+test "a cache replaced during the run isn't written to" {
+    provide { std.sys.MemFs } {
+        save(TEST_CACHE, alike(1), [0.5])?
+        let cache = Cache.open(.Some(TEST_CACHE))?
+        defer Cache.close(move cache)
+        std.sys.Fs.remove(TEST_CACHE)?
+        save(TEST_CACHE, alike(2), [0.25])?
+        cache.put(alike(3), [0.75])?
+        let flushed = try cache.flush()
+        assert flushed is .Err(.Changed { .. })
+    }
+}
