@@ -129,3 +129,155 @@ test "nothing listening fails the run once, at once, and nothing is cached" {
         }
     }
 }
+
+/// What came of sending a project's requests to the model on loopback.
+struct ModelRun {
+    sent: Result<(), SendError>
+    served: TestModel.Served
+    /// Requests whose answers were read.
+    answered: u64
+    /// Jobs settled.
+    settled: u64
+    /// Requests the same files need when planned again, from the cache the
+    /// run left.
+    left: u64 = 0
+}
+
+/// A config with one model, on loopback at `port`.
+priv fn model_config(port: u16) -> Config needs { std.sys.Env } fails { Config.Error } {
+    let entry = "models:\n  - api_base: http://127.0.0.1:$port\n    model: m\n    protocol: decisions\n    auth: none\n"
+    Config.parse(.Some(entry), ".judgelint.yml", .None)?
+}
+
+/// Plans `paths` in the project at `root` under one rule and sends the plan
+/// to a model served on `listener`, at `port`, that treats the odd request
+/// as `odd`.
+priv fn send_to_model(root: str, paths: [str], listener: std.os.Fd, port: u16, odd: TestModel.Odd) -> ModelRun
+    needs {
+        http.HostLookup, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process,
+        std.sys.Random, std.sys.TlsRoots, std.os.Libc,
+    }
+    fails { std.sys.IoError, Config.Error, Rule.Error, Client.Error, Cache.Error, Project.Error, PlanFailure }
+{
+    let config = model_config(port)?
+    let rules: std.arena.Arena<RuleId, Rule> = std.arena.Arena.from_vec([test_rule("smell", "")?])
+    let models = test_models(config)?
+    let cache = Cache.open(std.path.join(root, "cache.bin"))?
+    defer Cache.close(move cache)
+    let project = Project.open(Git.from_dir(root), .WorkingTree)?
+    defer Project.close(move project)
+    let run = Run.new(project, config, rules, models, cache)
+    let plan = Plan {}
+    let none: Option<Changes> = .None
+    if plan.absorb(plan_files(run, Candidates { paths: paths.to_vec(), changes: none, listed: false }, 1)) is .Some(failure) { fail failure }
+    let usage = Usage {}
+    let (sent, stopped, served) = scope {
+        let serving = fork { try serve_model(listener, odd) }
+        let sent = try send(run, mut plan, mut usage)
+        let stopped = try stop_model(port)
+        (sent, stopped, serving.join_ok())
+    }
+    if stopped is .Err(cause) { fail cause }
+    let settled = plan.jobs.ids().count({ id => plan.jobs[id] is .Settled { .. } })
+    ModelRun { sent, served: served?, answered: usage.requests, settled }
+}
+
+/// How many requests `paths` need when planned again with the cache a run
+/// left in the project at `root`.
+priv fn requests_left(root: str, paths: [str], port: u16) -> u64
+    needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc }
+    fails { Config.Error, Rule.Error, Client.Error, Cache.Error, Project.Error, PlanFailure }
+{
+    let config = model_config(port)?
+    let rules: std.arena.Arena<RuleId, Rule> = std.arena.Arena.from_vec([test_rule("smell", "")?])
+    let models = test_models(config)?
+    let cache = Cache.open(std.path.join(root, "cache.bin"))?
+    defer Cache.close(move cache)
+    let project = Project.open(Git.from_dir(root), .WorkingTree)?
+    defer Project.close(move project)
+    let run = Run.new(project, config, rules, models, cache)
+    let plan = Plan {}
+    let none: Option<Changes> = .None
+    if plan.absorb(plan_files(run, Candidates { paths: paths.to_vec(), changes: none, listed: false }, 1)) is .Some(failure) { fail failure }
+    plan.requests.len()
+}
+
+/// Sends requests for `count` files, the first of them the odd one, to a
+/// model on loopback that treats it as `odd`.
+priv fn model_run(count: u64, odd: TestModel.Odd) -> ModelRun
+    needs {
+        http.HostLookup, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process,
+        std.sys.Random, std.sys.TlsRoots, std.os.Libc,
+    }
+    fails { std.sys.IoError, Config.Error, Rule.Error, Client.Error, Cache.Error, Project.Error, PlanFailure }
+{
+    let dir = std.test.TempDir.with_prefix("judgelint")?
+    defer std.test.TempDir.close_quiet(move dir)
+    let paths: Vec<str> = ["app/f${100 + i}.rb" for i in 0..count]
+    for i in 0..count { write_in(dir.path(), paths[i], if i == 0 { "ODD\n" } else { "file $i\n" })? }
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let port = std.sys.Net.local_port(listener)?
+    let found = send_to_model(dir.path(), paths, listener, port, odd)?
+    found.left = requests_left(dir.path(), paths, port)?
+    found
+}
+
+test "an answer is settled and cached" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc, std.tasks.PoolTasks } {
+        provide { http.LiteralLookup, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty } {
+            let found = model_run(3, .Plain)?
+            assert found.sent is .Ok(_)
+            assert found.served.requests == 3 && found.answered == 3
+            assert found.settled == 3 && found.left == 0
+        }
+    }
+}
+
+test "a request the model was too busy for is sent again, and its answer kept" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc, std.tasks.PoolTasks } {
+        provide { http.LiteralLookup, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty } {
+            let found = model_run(3, .BusyOnce)?
+            assert found.sent is .Ok(_)
+            assert found.served.odd == 2 && found.served.requests == 4
+            assert found.answered == 3 && found.settled == 3 && found.left == 0
+        }
+    }
+}
+
+// The model holds the first request until the other 39 have arrived. A
+// sender that waited for its first 32 before starting more would never
+// send the last eight.
+test "one slow response holds up only itself" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc, std.tasks.PoolTasks } {
+        provide { http.LiteralLookup, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty } {
+            let found = model_run(40, .Late { others: 39 })?
+            assert found.sent is .Ok(_)
+            assert !found.served.gave_up
+            assert found.served.requests == 40 && found.settled == 40 && found.left == 0
+        }
+    }
+}
+
+test "a request that fails for good leaves the answers that came back saved" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc, std.tasks.PoolTasks } {
+        provide { http.LiteralLookup, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty } {
+            let found = model_run(5, .Denied { others: 4 })?
+            assert found.sent is .Err(.Ask { bad: .Status { code, .. } }) && code == 401
+            assert found.served.requests == 5 && !found.served.gave_up
+            assert found.answered == 4 && found.settled == 4 && found.left == 1
+        }
+    }
+}
+
+test "an answer that isn't JSON fails the run, and the others are kept" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc, std.tasks.PoolTasks } {
+        provide { http.LiteralLookup, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty } {
+            let found = model_run(3, .NotJson)?
+            assert found.sent is .Err(.Ask { bad: .NotJson { .. } })
+            assert found.served.requests == 3
+            assert found.answered == 2 && found.settled == 2 && found.left == 1
+        }
+    }
+}
