@@ -201,11 +201,21 @@ pub fn Target.to_request(target: Target, move body: Vec<u8>) -> http.ClientReque
     target.request.clone().with_bytes_body(move body)
 }
 
+/// Whether `detail`, what the `http` package says of a connection it
+/// couldn't make, says the other end refused it. The package keeps only the
+/// text of the system's error, so the text is made here from the same error
+/// and compared.
+priv fn is_connection_refused(detail: str) -> bool {
+    detail == std.text.show(std.sys.io_of(std.os.ECONNREFUSED, ""))
+}
+
 /// Whether a request that got no response might get one if sent again.
-/// One that couldn't connect won't, nor one answered at too great a length.
+/// One that was refused won't, nor one answered at too great a length.
+/// Nothing listening isn't going to change in a few seconds; a network
+/// that can't be reached might.
 pub fn is_worth_retrying(failure: http.ClientError) -> bool {
     match failure {
-        .Request { kind, .. } => !(kind is .Connect { .. }),
+        .Request { kind, .. } => !(kind is .Connect { detail } && is_connection_refused(detail)),
         .Response { kind, .. } => !(kind is .BodyTooLarge { .. }),
     }
 }

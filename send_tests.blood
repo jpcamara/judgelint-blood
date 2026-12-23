@@ -81,7 +81,7 @@ test "a response that says how long to wait is obeyed, up to thirty seconds" {
     }
 }
 
-test "a request with no response is sent again after two seconds, four and eight, unless it couldn't connect" {
+test "a request with no response is sent again after two seconds, four and eight, unless it was refused" {
     provide { std.sys.Env.Test } {
         let client = test_models(test_config("")?)?[ModelId.of(0)].client
         for attempt in 1..=3 {
@@ -91,8 +91,10 @@ test "a request with no response is sent again after two seconds, four and eight
             assert stalled is .Ok(after) && after == std.time.seconds((1 << attempt).to_i64())
         }
         assert (try retry_wait(client, failed_with(.Transport { detail: "reset" }), 4)) is .Err(.Ask { bad: .Unreachable { .. } })
-        let closed = failed_with(.Connect { detail: "Connection refused" })
-        assert (try retry_wait(client, closed, 1)) is .Err(.Ask { bad: .Unreachable { .. } })
+        let unreachable = failed_with(.Connect { detail: std.text.show(std.sys.io_of(std.os.ENETUNREACH, "")) })
+        assert (try retry_wait(client, unreachable, 1)) is .Ok(after) && after == std.time.seconds(2)
+        let refused = failed_with(.Connect { detail: std.text.show(std.sys.io_of(std.os.ECONNREFUSED, "")) })
+        assert (try retry_wait(client, refused, 1)) is .Err(.Ask { bad: .Unreachable { .. } })
     }
 }
 

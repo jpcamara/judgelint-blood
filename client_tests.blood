@@ -156,3 +156,72 @@ test "the answers may be wrapped in a result" {
     assert unwrapped("{\"result\":[]}") == "{\"result\":[]}"
     assert is_json(" {\"a\": [1, 2]} ") && !is_json("{\"a\": 1} x") && !is_json("<html>")
 }
+
+/// A request that couldn't connect, as the `http` package reports the
+/// system's error `code`.
+priv fn unconnected(code: i32) -> http.ClientError {
+    .Request { method: .Post, url: "http://127.0.0.1:1/", kind: .Connect { detail: std.text.show(std.sys.io_of(code, "")) } }
+}
+
+/// How the reactor says a request to `url` couldn't be opened, or none
+/// when it could.
+priv fn open_failure(url: str) -> Option<http.ClientError>
+    needs { http.HostLookup, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random }
+    fails { std.sys.IoError, http.ClientError }
+{
+    let config = http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)
+    let core = http.ClientReactorCore.open(config)?
+    defer http.ClientReactorCore.shutdown(move core)
+    let none: Option<tls.TrustStore> = .None
+    let prepared = config.resolve_request(http.ClientRequest.post(url), move none)?
+    let _ = core.submit_open(move prepared, std.sys.Clock.now())
+    let failure: Option<http.ClientError> = .None
+    let settled = false
+    while !settled {
+        core.poll_once(.Some(1_000_000_000))?
+        for event in move core.take_events() {
+            match move event {
+                .OpenFailed { err, .. } => {
+                    failure = .Some(err)
+                    settled = true
+                },
+                .Opened { response, .. } => {
+                    let (_, _, handle) = http.OpenedResponse.into_parts(move response)
+                    let _ = core.submit_close(move handle, true, std.sys.Clock.now())
+                    settled = true
+                },
+                .ReadDone { .. } | .ReadFailed { .. } | .Closed { .. } => {},
+            }
+        }
+    }
+    failure
+}
+
+/// A loopback port nothing listens on: one that was listened on and closed.
+priv fn closed_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.local_port(listener)?
+}
+
+test "only a connection that was refused isn't worth another try" {
+    assert !is_worth_retrying(unconnected(std.os.ECONNREFUSED))
+    let others: Vec<i32> = [std.os.ENETUNREACH, std.os.EHOSTUNREACH, std.os.EADDRNOTAVAIL, std.os.EAFNOSUPPORT]
+    for code in others { assert is_worth_retrying(unconnected(code)) }
+    assert is_worth_retrying(.Request { method: .Post, url: "http://127.0.0.1:1/", kind: .Connect { detail: "no reachable address" } })
+    assert is_worth_retrying(.Request { method: .Post, url: "http://127.0.0.1:1/", kind: .Timeout { phase: .Connect } })
+}
+
+// judgelint knows a refusal by the text the `http` package keeps of the
+// system's error. If an upgrade words it another way, these fail.
+test "a port nothing listens on is reported as a refusal, by the system and by the simulator" {
+    provide { http.LiteralLookup, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live } {
+        let failure = open_failure("http://127.0.0.1:${closed_port()?}/")?
+        assert failure is .Some(.Request { kind: .Connect { .. }, .. })
+        assert failure is .Some(refused) && !is_worth_retrying(refused)
+    }
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, http.LiteralLookup } {
+        let failure = open_failure("http://127.0.0.1:1/")?
+        assert failure is .Some(refused) && !is_worth_retrying(refused)
+    }
+}
