@@ -226,6 +226,7 @@ priv struct Receiver {
     /// For each job in `jobs`, each model's answers.
     priv answers: Vec<Answers> = []
     priv values: Vec<f64> = []
+    priv reader: Cache.Reader = Cache.Reader {}
     priv settled: Vec<Settlement> = []
     priv added: Cache.Additions = Cache.Additions {}
     priv usage: Usage = Usage {}
@@ -346,7 +347,10 @@ priv fn Receiver.receive(
 
 /// Fills in the answers earlier runs left to the questions of a job that
 /// weren't sent.
-priv fn Receiver.fill_cached(mut receiver: Receiver, run: Run, plan: Plan, ask: Ask, slot: u64) {
+priv fn Receiver.fill_cached(mut receiver: Receiver, run: Run, plan: Plan, ask: Ask, slot: u64)
+    needs { std.sys.Fs }
+    fails { CacheError }
+{
     if run.cache.is_empty() { return }
     let state = std.enc.hex_32(ask.state_digest)
     let set = plan.sets[ask.set]
@@ -355,19 +359,23 @@ priv fn Receiver.fill_cached(mut receiver: Receiver, run: Run, plan: Plan, ask: 
         for place in 0..set.questions.len() {
             if receiver.answers[at].get(place) is .Some(_) { continue }
             let question = plan.questions[set.questions[place]]
-            let hit = run.cache.get_into(Cache.key(question.digest, state, run.models[id].label), mut receiver.values)
+            let hit = run.cache.get_into(mut receiver.reader, Cache.key(question.digest, state, run.models[id].label), mut receiver.values)?
             if hit && question.is_answered_by(receiver.values) { receiver.answers[at].set(place, receiver.values) }
         }
     }
 }
 
-/// Settles the window's jobs whose requests were all answered.
-priv fn Receiver.settle(mut receiver: Receiver, run: Run, plan: Plan) {
+/// Settles the window's jobs whose requests were all answered. One whose
+/// earlier answers can't be read from the cache fails the run.
+priv fn Receiver.settle(mut receiver: Receiver, run: Run, plan: Plan) needs { std.sys.Fs } {
     for slot in 0..receiver.jobs.len() {
         if receiver.open[slot] != 0 { continue }
         let job = receiver.jobs[slot]
         let ask = if plan.jobs[job] is .Waiting { ask } { ask } else { continue }
-        receiver.fill_cached(run, plan, ask, slot)
+        if (try receiver.fill_cached(run, plan, ask, slot)) is .Err(bad) {
+            receiver.fail_at(receiver.from, .Cache { bad })
+            continue
+        }
         let answers = receiver.answers[slot * run.models.len()..(slot + 1) * run.models.len()]
         let verdicts = verdicts_for(run, plan.questions, plan.sets[ask.set], answers, ask.source, ask.expected)
         receiver.settled.push(Settlement { job, verdicts })

@@ -4,8 +4,10 @@
 ///
 /// The file is a log: a header, then a record per answer, its 32-byte key,
 /// how many probabilities it has (u32), and each as an f64, little-endian.
-/// Opening it reads the file once and indexes the keys. New answers are
-/// appended, and a later record replaces an earlier one with the same key.
+/// Opening it reads through the file once and keeps where each record is,
+/// not the answers: those are read a block at a time when they're asked
+/// for. New answers are appended, and a later record replaces an earlier
+/// one with the same key.
 /// Runs that share a cache take turns appending, under a lock, and keep each
 /// other's records; a record cut short by a killed run is dropped before the
 /// next append. A file that isn't a cache is an error, never overwritten.
@@ -20,6 +22,11 @@ priv const COUNT_LIMIT: u64 = 1 << 24
 priv const PENDING_BYTES: u64 = 1 << 20
 /// The mode a new cache file is made with, before the umask.
 priv const CACHE_MODE: u32 = 0o666
+/// How much of the file is read at a time to index it.
+priv const INDEX_BLOCK: u64 = 256 << 10
+/// How much is read at a time to answer from it. A file's answers were
+/// saved together, and the next file's after them.
+priv const ANSWER_BLOCK: u64 = 16 << 10
 
 /// A cache that can't be read or saved.
 pub enum CacheError {
@@ -47,21 +54,35 @@ pub fn CacheError.message(error: CacheError) -> str {
     }
 }
 
-/// The answers of earlier runs, as the cache file held them when the run
-/// began. Nothing changes it, so every task can read it.
+/// Where a record is in the cache file, under the start of its key.
+@derive(Copy)
+priv struct Cache.Entry {
+    /// The key's first eight bytes.
+    head: u64
+    at: u64
+}
+
+/// Where the answers of earlier runs are in the cache file, as it was when
+/// the run began. Nothing changes it, so every task can read it.
 pub linear struct Cache {
     /// Where answers are kept. Without one, under --no-cache, nothing is.
     priv path: Option<str>
-    /// The file that was indexed, kept open so another put in its place is noticed.
+    /// The file that was indexed, kept open to read answers from, and so
+    /// another put in its place is noticed.
     priv store: Option<std.os.Fd>
-    /// The file's contents when it was indexed.
-    priv bytes: Vec<u8>
-    /// Where each key's latest record starts in `bytes`, in a table probed
-    /// from the key's first bytes. No record starts at 0, so 0 is an empty slot.
-    priv slots: Vec<u64>
+    /// Each whole record, by the start of its key and then by its place:
+    /// of the records under one key, the latest is last.
+    priv index: Vec<Cache.Entry>
     /// Where the last whole record ended when the file was indexed, or 0 when
     /// it was new or empty.
     priv end: u64
+}
+
+/// The part of the cache file a task read last. Each task has its own.
+pub struct Cache.Reader {
+    priv block: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Where the block starts in the file.
+    priv from: u64 = 0
 }
 
 /// The answers a run adds, until they're written to the cache file.
@@ -88,36 +109,38 @@ priv fn next_record(bytes: [u8], at: u64) -> Option<u64> {
     if next > bytes.len || count >= COUNT_LIMIT { .None } else { .Some(next) }
 }
 
-/// The slot `key` is looked for first in a table of `len` slots.
-priv fn first_slot(key: [u8], len: u64) -> u64 {
-    std.bytes.load_u64_le(key, 0) & (len - 1)
+/// Makes the block hold the `len` bytes of `store` at `at`, reading that
+/// much or `ahead` when it doesn't. False when the file ends before them.
+priv fn Cache.Reader.hold(mut reader: Cache.Reader, store: std.os.Fd, at: u64, len: u64, ahead: u64) -> bool
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    if at >= reader.from && at + len <= reader.from + reader.block.len() { return true }
+    reader.block.clear()
+    reader.from = at
+    std.sys.Fs.read_at(store, at, std.num.max(len, ahead), mut reader.block)?
+    reader.block.len() >= len
 }
 
-/// A table of where each key's latest record starts in `bytes`, and where
-/// the last whole record ends. An empty file is an empty cache.
-priv fn index_records(bytes: [u8]) -> (Vec<u64>, u64) {
-    if bytes.is_empty() { return ([], 0) }
-    let count: u64 = 0
+/// Where each whole record of the `length` bytes of `store` is, and where
+/// the last one ends. An empty file is an empty cache. None when the file
+/// isn't a cache.
+priv fn index_store(store: std.os.Fd, length: u64) -> Option<(Vec<Cache.Entry>, u64)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if length == 0 { return .Some(([], 0)) }
+    let reader = Cache.Reader {}
+    let headed = reader.hold(store, 0, CACHE_HEADER.len(), INDEX_BLOCK)? && std.bytes.starts_with(reader.block, CACHE_HEADER)
+    if !headed { return .None }
+    let index: Vec<Cache.Entry> = []
     let at = CACHE_HEADER.len()
-    while next_record(bytes, at) is .Some(next) {
-        count += 1
+    while at + RECORD_HEAD <= length && reader.hold(store, at, RECORD_HEAD, INDEX_BLOCK)? {
+        let count = std.bytes.load_u32_le(reader.block, at - reader.from + 32).to_u64()
+        let next = at + RECORD_HEAD + count * 8
+        if next > length || count >= COUNT_LIMIT { break }
+        index.push(Cache.Entry { head: std.bytes.load_u64_le(reader.block, at - reader.from), at })
         at = next
     }
-    // A power of two, at most half full.
-    let room: u64 = 8
-    while room < count * 2 { room *= 2 }
-    let slots: Vec<u64> = Vec.filled(room, 0)
-    let at = CACHE_HEADER.len()
-    while next_record(bytes, at) is .Some(next) {
-        let slot = first_slot(bytes[at..at + 32], slots.len())
-        // A later record replaces an earlier one with the same key.
-        while slots[slot] != 0 && bytes[slots[slot]..slots[slot] + 32] != bytes[at..at + 32] {
-            slot = (slot + 1) & (slots.len() - 1)
-        }
-        slots[slot] = at
-        at = next
-    }
-    (slots, at)
+    index.sort_by(|a, b| if a.head == b.head { a.at.cmp(b.at) } else { a.head.cmp(b.head) })
+    .Some((index, at))
 }
 
 priv fn is_link(path: str) -> bool needs { std.sys.Fs } {
@@ -131,21 +154,9 @@ priv fn refuse_link(path: str) needs { std.sys.Fs } fails { CacheError } {
     if !dir.is_empty() && is_link(dir) { fail .Link { path: dir } }
 }
 
-/// The contents of the cache file open as `store`.
-priv fn read_store(store: std.os.Fd, path: str) -> Vec<u8> needs { std.sys.Fs } fails { CacheError } {
-    try {
-        let length = std.sys.Fs.size(store)?
-        let bytes = std.bytes.Bytes.with_capacity(length)
-        std.sys.Fs.read_at(store, 0, length, mut bytes)?
-        bytes.into_vec()
-    } catch {
-        cause => fail .Unreadable { path: path.clone(), cause },
-    }
-}
-
 /// A cache with no file behind it yet.
 priv fn Cache.unsaved(move path: Option<str>) -> Cache {
-    Cache { path, store: .None, bytes: [], slots: [], end: 0 }
+    Cache { path, store: .None, index: [], end: 0 }
 }
 
 /// A cache that keeps nothing, as under --no-cache.
@@ -160,31 +171,58 @@ pub fn Cache.open(move path: Option<str>) -> Cache needs { std.sys.Fs } fails { 
     if !(std.sys.Fs.exists(file) ?? false) { return Cache.unsaved(move path) }
     let store = std.sys.Fs.open(file, .Read) catch { cause => fail .Unreadable { path: file, cause } }
     errdefer std.sys.Fs.close_quiet(move store)
-    let bytes = read_store(store, file)?
-    if !bytes.is_empty() && !std.bytes.starts_with(bytes, CACHE_HEADER) { fail .NotCache { path: file, saving: false } }
-    let (slots, end) = index_records(bytes)
-    Cache { path, store: .Some(move store), bytes, slots, end }
+    let indexed = try { index_store(store, std.sys.Fs.size(store)?)? } catch { cause => fail .Unreadable { path: file, cause } }
+    let (index, end) = indexed ?? fail .NotCache { path: file, saving: false }
+    Cache { path, store: .Some(move store), index, end }
 }
 
 /// Whether earlier runs left no answers, so there's nothing to look up.
 pub fn Cache.is_empty(cache: Cache) -> bool {
-    cache.slots.is_empty()
+    cache.index.is_empty()
 }
 
-/// Fills `values` with the probabilities stored under `key`, and says
-/// whether there were any.
-pub fn Cache.get_into(cache: Cache, key: [u8], mut values: Vec<f64>) -> bool {
+/// Fills `values` from the record of `store` at `at`, when it's under
+/// `key`. None when the file ends before the record does.
+priv fn Cache.Reader.read_under(mut reader: Cache.Reader, store: std.os.Fd, at: u64, key: [u8], mut values: Vec<f64>) -> Option<bool>
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    if !reader.hold(store, at, RECORD_HEAD, ANSWER_BLOCK)? { return .None }
+    if reader.block.view_range(at - reader.from, at - reader.from + 32) != key { return .Some(false) }
+    let count = std.bytes.load_u32_le(reader.block, at - reader.from + 32).to_u64()
+    if !reader.hold(store, at, RECORD_HEAD + count * 8, ANSWER_BLOCK)? { return .None }
+    let first = at - reader.from + RECORD_HEAD
+    for i in 0..count { values.push(f64.from_bits(std.bytes.load_u64_le(reader.block, first + i * 8))) }
+    .Some(true)
+}
+
+/// Fills `values` from the latest record of `store` under `key`, and says
+/// whether there was one. None when the file ends before a record does.
+priv fn Cache.Reader.find(mut reader: Cache.Reader, index: [Cache.Entry], store: std.os.Fd, key: [u8], mut values: Vec<f64>) -> Option<bool>
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    let head = std.bytes.load_u64_le(key, 0)
+    let at = std.slice.partition_point(index, |entry| entry.head <= head)
+    // Records that start as the key does, the latest first.
+    while at > 0 && index[at - 1].head == head {
+        at -= 1
+        let read = reader.read_under(store, index[at].at, key, mut values)?
+        if read? { return .Some(true) }
+    }
+    .Some(false)
+}
+
+/// Fills `values` with the probabilities stored under `key`, read through
+/// `reader`, and says whether there were any.
+pub fn Cache.get_into(cache: Cache, mut reader: Cache.Reader, key: [u8], mut values: Vec<f64>) -> bool
+    needs { std.sys.Fs }
+    fails { CacheError }
+{
     values.clear()
-    if cache.slots.is_empty() { return false }
-    let slot = first_slot(key, cache.slots.len())
-    while cache.slots[slot] != 0 {
-        let at = cache.slots[slot]
-        if cache.bytes[at..at + 32] == key {
-            let count = std.bytes.load_u32_le(cache.bytes, at + 32).to_u64()
-            for i in 0..count { values.push(f64.from_bits(std.bytes.load_u64_le(cache.bytes, at + RECORD_HEAD + i * 8))) }
-            return true
-        }
-        slot = (slot + 1) & (cache.slots.len() - 1)
+    if cache.path is .Some(path) && cache.store is .Some(store) {
+        let found = reader.find(cache.index, store, key, mut values) catch { cause => fail .Unreadable { path: path.clone(), cause } }
+        return found ?? fail .Changed { path: path.clone() }
     }
     false
 }

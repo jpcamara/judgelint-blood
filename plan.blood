@@ -56,6 +56,7 @@ pub struct Run {
 /// Why a run couldn't be planned.
 pub enum PlanError {
     Project { bad: ProjectError }
+    Cache { bad: CacheError }
     Pattern { bad: BadPattern }
     Context { rule: str, bad: ProjectError }
     /// Rules with examples of one kind only; each entry is what to add.
@@ -66,6 +67,7 @@ pub enum PlanError {
 pub fn PlanError.message(error: PlanError) -> str {
     match error {
         .Project { bad } => bad.message(),
+        .Cache { bad } => bad.message(),
         .Pattern { bad } => bad.message(),
         .Context { rule, bad } => "Context of $rule: ${bad.message()}",
         .Examples { missing } => "Examples need both kinds: add ${std.text.join(missing, ", ")}",
@@ -317,6 +319,7 @@ pub fn States.has_prose(states: States, group: RuleId) -> bool {
 /// are few.
 pub struct Planner {
     priv states: States = States {}
+    priv reader: Cache.Reader = Cache.Reader {}
     priv values: Vec<f64> = []
     /// Each model's cached answers to the job being packed.
     priv answers: Vec<Answers> = []
@@ -367,13 +370,16 @@ priv enum Packed {
 
 /// Finds a model's cached answers to a job's questions, and adds the
 /// places of the questions it has none for to those to ask.
-priv fn Planner.look_up(mut planner: Planner, run: Run, id: ModelId, set: SetId, state: Option<str>) {
+priv fn Planner.look_up(mut planner: Planner, run: Run, id: ModelId, set: SetId, state: Option<str>)
+    needs { std.sys.Fs }
+    fails { CacheError }
+{
     let slot = id.index.to_u64()
     planner.answers[slot].clear()
     for i in 0..planner.sets[set].questions.len() {
         let question = planner.questions[planner.sets[set].questions[i]]
         let hit = state is .Some(digest)
-            && run.cache.get_into(Cache.key(question.digest, digest, run.models[id].label), mut planner.values)
+            && run.cache.get_into(mut planner.reader, Cache.key(question.digest, digest, run.models[id].label), mut planner.values)?
             && question.is_answered_by(planner.values)
         if hit {
             planner.answers[slot].push(.Some(planner.values))
@@ -414,7 +420,10 @@ priv fn pack_pending(
 
 /// Looks a job's questions up in the cache, for each model, and packs the
 /// rest into requests.
-priv fn Planner.pack(mut planner: Planner, run: Run, set: SetId, digest: [u8; 32], state_len: [u64; 2]) -> Packed {
+priv fn Planner.pack(mut planner: Planner, run: Run, set: SetId, digest: [u8; 32], state_len: [u64; 2]) -> Packed
+    needs { std.sys.Fs }
+    fails { CacheError }
+{
     let requests = planner.out.requests.len()
     let asked = planner.out.asked.len()
     // An empty cache has no answers, so there's nothing to look up.
@@ -423,7 +432,7 @@ priv fn Planner.pack(mut planner: Planner, run: Run, set: SetId, digest: [u8; 32
     for id in run.models.ids() {
         let model = run.models[id]
         let from = planner.out.asked.len()
-        planner.look_up(run, id, set, state)
+        planner.look_up(run, id, set, state)?
         if planner.out.asked.len() == from { continue }
         let base = model.client.tokens(state_len[model.client.endpoint.protocol.slot()])
         if !pack_pending(id, model.client.endpoint, base, planner.questions, planner.sets[set], from, mut planner.out) {
@@ -440,7 +449,10 @@ priv fn Planner.pack(mut planner: Planner, run: Run, set: SetId, digest: [u8; 32
 priv fn Planner.plan_state(
     mut planner: Planner, run: Run, move source: Source, group: RuleId, members: [RuleId], scan: Scan,
     lines: Option<view Changed>, expected: Option<Expected>, unjudgeable: bool,
-) {
+)
+    needs { std.sys.Fs }
+    fails { PlanError }
+{
     let (state_digest, state_len) = planner.states.close(run, group)
     let ruled: Vec<RuleId> = []
     let ranges: Vec<Vec<Lines>> = []
@@ -458,7 +470,7 @@ priv fn Planner.plan_state(
         return
     }
     let set = planner.set_for(run, Subject { source, scan, lines }, ruled, ranges)
-    let job: Job = match planner.pack(run, set, state_digest, state_len) {
+    let job: Job = match planner.pack(run, set, state_digest, state_len) catch { bad => fail .Cache { bad } } {
         .TooLarge => .Settled { verdicts: skipped_verdicts(ruled, source.path, expected) },
         .Asked => .Waiting { ask: Ask { source, group, set, state_digest, expected } },
         .Answered => {
@@ -497,7 +509,7 @@ priv fn Planner.plan_text(mut planner: Planner, run: Run, path: str, lines: Opti
         let scan = Scan {}
         push_file(mut planner.states.json, path, planner.states.text, mut scan)
         let source = Source { path: path.clone(), shown_as: .None, origin: .File }
-        planner.plan_state(run, move source, group, members, scan, lines, .None, false)
+        planner.plan_state(run, move source, group, members, scan, lines, .None, false)?
     }
     planner.governing = left
 }
@@ -755,11 +767,14 @@ pub fn Plan.absorb(mut plan: Plan, move shares: Vec<Share>) -> Option<PlanFailur
             chunk.sets_from = sets_from
             chunks.push(chunk)
         }
-        if share.failed is .Some(failure) && failure.at < (if failed is .Some(first) { first.at } else { std.u64.MAX }) {
-            failed = .Some(failure)
-        }
+        if share.failed is .Some(failure) && !(failed is .Some(first) && first.at <= failure.at) { failed = .Some(failure) }
     }
     chunks.sort_by_key(|chunk| chunk.first)
+    if plan.jobs.is_empty() {
+        let count = 0
+        for chunk in chunks { count += chunk.planned.jobs.len() }
+        plan.jobs = std.arena.Arena.with_capacity(count)
+    }
     for chunk in move chunks { plan.append(move chunk) }
     failed
 }
@@ -785,7 +800,7 @@ pub fn Planner.plan_directories(mut planner: Planner, run: Run, directories: [st
             let files = planner.states.push_directory(run, source, changed is .Some(_), mut scan)?
             let unjudgeable = files is .None
             source.origin = .Directory { files: files ?? [] }
-            planner.plan_state(run, move source, group, members, scan, .Some(whole), .None, unjudgeable)
+            planner.plan_state(run, move source, group, members, scan, .Some(whole), .None, unjudgeable)?
         }
     }
 }
@@ -887,7 +902,7 @@ pub fn Planner.plan_examples(mut planner: Planner, run: Run) -> Vec<RuleId>
         planner.states.open(run, run.groups[rule])?
         let scan = Scan {}
         let source = planner.states.push_example(run, move source, run.rules[rule].scope == .Directory, mut scan)?
-        planner.plan_state(run, move source, run.groups[rule], [rule], scan, .Some(whole), .Some(expected), false)
+        planner.plan_state(run, move source, run.groups[rule], [rule], scan, .Some(whole), .Some(expected), false)?
     }
     untested
 }
@@ -918,10 +933,18 @@ pub fn Plan.estimated_cost(plan: Plan, run: Run) -> Option<f64> {
 /// Every verdict, in the order the sources were given. A job still waiting
 /// has none.
 pub fn Plan.into_verdicts(move plan: Plan) -> Vec<Verdict> {
-    let verdicts: Vec<Verdict> = []
-    for job in plan.jobs.values_view() {
-        if job is .Settled { verdicts: settled } {
-            for verdict in settled { verdicts.push(verdict.clone()) }
+    let Plan { jobs, .. } = move plan
+    let count = 0
+    for job in jobs.values_view() {
+        if job is .Settled { verdicts: settled } { count += settled.len() }
+    }
+    let verdicts: Vec<Verdict> = Vec.with_capacity(count)
+    for id in jobs.ids() {
+        jobs.update_at(id) { mut job =>
+            match move std.mem.replace(mut job, Job.Settled { verdicts: [] }) {
+                .Settled { verdicts: settled } => for verdict in move settled { verdicts.push(verdict) },
+                .Waiting { .. } => {},
+            }
         }
     }
     verdicts

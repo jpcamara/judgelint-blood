@@ -9,7 +9,7 @@ priv fn saved(path: str, key: [u8]) -> Option<Vec<f64>> needs { std.sys.Fs } fai
     let added = Cache.Additions {}
     defer Cache.close(move cache)
     let values: Vec<f64> = []
-    if cache.get_into(key, mut values) { .Some(values) } else { .None }
+    if cache.get_into(mut Cache.Reader {}, key, mut values)? { .Some(values) } else { .None }
 }
 
 /// Puts `values` under `key` in the cache at `path`, in a run of its own.
@@ -171,8 +171,9 @@ test "many answers over two runs" {
         let added = Cache.Additions {}
         defer Cache.close(move cache)
         let values: Vec<f64> = []
+        let reader = Cache.Reader {}
         for i in 0..1000 {
-            assert cache.get_into(Cache.key("$i", "s", "m"), mut values)
+            assert cache.get_into(mut reader, Cache.key("$i", "s", "m"), mut values)?
             let expected: Vec<f64> = if i < 300 && i % 10 != 0 { [i.to_f64()] } else { [i.to_f64(), 1.0] }
             assert values == expected
         }
@@ -215,7 +216,7 @@ test "without a path nothing is kept" {
         cache.put(mut added, alike(1), [0.5])?
         cache.flush(mut added)?
         let values: Vec<f64> = []
-        assert !cache.get_into(alike(1), mut values)
+        assert !cache.get_into(mut Cache.Reader {}, alike(1), mut values)?
         assert std.sys.Fs.list("/")?.is_empty()
     }
 }
@@ -231,5 +232,46 @@ test "a cache replaced during the run isn't written to" {
         cache.put(mut added, alike(3), [0.75])?
         let flushed = try cache.flush(mut added)
         assert flushed is .Err(.Changed { .. })
+    }
+}
+
+test "answers are read from the file as it is, a block at a time" {
+    provide { std.sys.MemFs } {
+        // More than a block of answers, each long enough to cross one.
+        let long: Vec<f64> = [i.to_f64() for i in 0..400]
+        {
+            let cache = Cache.open(.Some(TEST_CACHE))?
+            let added = Cache.Additions {}
+            defer Cache.close(move cache)
+            for i in 0..20 { cache.put(mut added, Cache.key("$i", "s", "m"), long)? }
+            cache.flush(mut added)?
+        }
+        let cache = Cache.open(.Some(TEST_CACHE))?
+        defer Cache.close(move cache)
+        let values: Vec<f64> = []
+        let reader = Cache.Reader {}
+        // Out of the order they were saved in, and one twice.
+        let asked: Vec<u64> = [19, 0, 7, 7, 12]
+        for i in asked {
+            assert cache.get_into(mut reader, Cache.key("$i", "s", "m"), mut values)?
+            assert values == long
+        }
+        assert !cache.get_into(mut reader, Cache.key("20", "s", "m"), mut values)?
+    }
+}
+
+test "a cache cut short while it's read is an error" {
+    provide { std.sys.MemFs } {
+        save(TEST_CACHE, alike(1), [0.5, 0.25])?
+        let cache = Cache.open(.Some(TEST_CACHE))?
+        defer Cache.close(move cache)
+        {
+            let file = std.sys.Fs.open(TEST_CACHE, .ReadWrite)?
+            defer std.sys.Fs.close_quiet(move file)
+            std.sys.Fs.truncate(file, 20)?
+        }
+        let values: Vec<f64> = []
+        let read = try cache.get_into(mut Cache.Reader {}, alike(1), mut values)
+        assert read is .Err(.Changed { .. })
     }
 }
