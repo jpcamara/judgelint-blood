@@ -1,0 +1,29 @@
+/// The two ways a decision model is asked. System One takes
+/// `{model, state, questions}` with the questions keyed by name. OpenAI's
+/// Decisions API takes `{model, input, questions}` with the questions as a
+/// list.
+namespace judgelint
+
+/// How a request is laid out and its answers are read.
+@derive(Copy, Eq)
+pub enum Protocol {
+    SystemOne
+    Decisions
+}
+
+/// The protocol's name in a config file.
+pub fn Protocol.from_name(name: str) -> Option<Protocol> {
+    match name {
+        "system_one" => .Some(.SystemOne),
+        "decisions" => .Some(.Decisions),
+        _ => .None,
+    }
+}
+
+/// The name the Rust version files cached answers under.
+pub fn Protocol.label(protocol: Protocol) -> str {
+    match protocol {
+        .SystemOne => "SystemOne",
+        .Decisions => "Decisions",
+    }
+}

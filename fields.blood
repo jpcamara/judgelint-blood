@@ -1,0 +1,212 @@
+/// Typed reads of a YAML mapping, for the config file and for frontmatter.
+/// A key the reader doesn't name is an error, so a misspelled setting is
+/// never silently ignored.
+namespace judgelint
+
+/// Why a YAML mapping can't be used. Every message starts with the file.
+pub enum BadYaml {
+    /// The text isn't YAML, or is more than a config would hold.
+    Syntax { path: str, line: u64, column: u64, detail: str }
+    /// The document isn't a mapping.
+    NotMapping { path: str }
+    /// A key the mapping doesn't take.
+    UnknownKey { path: str, key: str }
+    /// A value that isn't what its key takes.
+    WrongKind { path: str, key: str, expected: str }
+}
+
+/// What the user is told.
+pub fn BadYaml.message(bad: BadYaml) -> str {
+    match bad {
+        .Syntax { path, line, column, detail } => "$path: $detail at line $line column $column",
+        .NotMapping { path } => "$path: expected a mapping of settings",
+        .UnknownKey { path, key } => "$path: unknown key $key",
+        .WrongKind { path, key, expected } => "$path: $key must be $expected",
+    }
+}
+
+/// Configs and frontmatter are small: anything this large is something else.
+priv const YAML_LIMITS: yaml.Options = yaml.Options {
+    max_depth: 32,
+    max_nodes: 50_000,
+    max_decoded_bytes: 1_048_576,
+    max_input_bytes: 1_048_576,
+}
+
+/// A YAML document whose root is a mapping, and the file it came from.
+pub struct Fields {
+    doc: yaml.Doc
+    /// The root mapping; none for a document with nothing in it.
+    root: Option<yaml.NodeId>
+    path: str
+}
+
+/// Whether `text` holds nothing but blank lines, comments and `---`.
+priv fn is_blank_yaml(text: str) -> bool {
+    for line in text.lines() {
+        let line = line.trim_view()
+        if !(line.is_empty() || line.starts_with("#") || line == "---") { return false }
+    }
+    true
+}
+
+/// Reads `text`, from the file at `path`. A document with nothing in it has
+/// no keys.
+pub fn Fields.parse(text: str, path: str) -> Fields fails { BadYaml } {
+    if is_blank_yaml(text) {
+        return Fields { doc: yaml.Doc.new(), root: .None, path: path.clone() }
+    }
+    let doc = yaml.parse_with(text, YAML_LIMITS) catch {
+        bad => fail .Syntax { path: path.clone(), line: bad.line, column: bad.col, detail: bad.msg },
+    }
+    let root = doc.root_id()
+    if root is .Some(id) && doc.kind(id) != .Map { fail .NotMapping { path: path.clone() } }
+    Fields { doc, root, path: path.clone() }
+}
+
+/// The keys of the mapping at `map`, in order.
+pub fn Fields.keys(fields: Fields, map: yaml.NodeId) -> Vec<str> {
+    let keys: Vec<str> = []
+    let cur = fields.doc.first_child(map)
+    while cur is .Some(key) {
+        keys.push(fields.doc.as_str(key) ?? "")
+        let value = fields.doc.next_child(map, key) ?? break
+        cur = fields.doc.next_child(map, value)
+    }
+    keys
+}
+
+/// Fails unless every key of the mapping at `map` is one of `known`.
+pub fn Fields.allow_only(fields: Fields, map: yaml.NodeId, known: [str]) fails { BadYaml } {
+    for key in move fields.keys(map) {
+        if !known.any({ name => name == key }) { fail .UnknownKey { path: fields.path.clone(), key } }
+    }
+}
+
+/// The value of `key` in the mapping at `map`, unless it's missing or null.
+pub fn Fields.value(fields: Fields, map: Option<yaml.NodeId>, key: str) -> Option<yaml.NodeId> {
+    let node = fields.doc.get(map?, key)?
+    if fields.doc.is_null(node) { .None } else { .Some(node) }
+}
+
+priv fn Fields.wrong(fields: Fields, key: str, expected: str) -> BadYaml {
+    .WrongKind { path: fields.path.clone(), key: key.clone(), expected: expected.clone() }
+}
+
+/// The text at `key`: any scalar, as written.
+pub fn Fields.text(fields: Fields, map: Option<yaml.NodeId>, key: str) -> Option<str> fails { BadYaml } {
+    let node = fields.value(map, key)?
+    if fields.doc.kind(node) != .Scalar { fail fields.wrong(key, "text") }
+    fields.doc.as_str(node)
+}
+
+/// The number at `key`.
+pub fn Fields.number(fields: Fields, map: Option<yaml.NodeId>, key: str) -> Option<f64> fails { BadYaml } {
+    let node = fields.value(map, key)?
+    if !fields.is_plain(node) { fail fields.wrong(key, "a number") }
+    .Some(fields.doc.as_f64(node) ?? fail fields.wrong(key, "a number"))
+}
+
+/// The whole number at `key`.
+pub fn Fields.count(fields: Fields, map: Option<yaml.NodeId>, key: str) -> Option<u64> fails { BadYaml } {
+    let node = fields.value(map, key)?
+    if !fields.is_plain(node) { fail fields.wrong(key, "a whole number") }
+    .Some(fields.doc.as_u64(node) ?? fail fields.wrong(key, "a whole number"))
+}
+
+/// The texts at `key`, written as one value or a list of them.
+pub fn Fields.list(fields: Fields, map: Option<yaml.NodeId>, key: str) -> Option<Vec<str>> fails { BadYaml } {
+    let node = fields.value(map, key)?
+    match fields.doc.kind(node) {
+        .Scalar => .Some([fields.doc.as_str(node) ?? ""]),
+        .Seq => {
+            let items: Vec<str> = []
+            for item in fields.children(node) {
+                if fields.doc.kind(item) != .Scalar { fail fields.wrong(key, "text, or a list of texts") }
+                items.push(fields.doc.as_str(item) ?? "")
+            }
+            .Some(items)
+        },
+        _ => fail fields.wrong(key, "text, or a list of texts"),
+    }
+}
+
+/// The mapping at `key`.
+pub fn Fields.mapping(fields: Fields, map: Option<yaml.NodeId>, key: str) -> Option<yaml.NodeId> fails { BadYaml } {
+    let node = fields.value(map, key)?
+    if fields.doc.kind(node) != .Map { fail fields.wrong(key, "a mapping") }
+    .Some(node)
+}
+
+/// The children of a sequence, or a mapping's keys and values in turn.
+pub fn Fields.children(fields: Fields, parent: yaml.NodeId) -> Vec<yaml.NodeId> {
+    let found: Vec<yaml.NodeId> = []
+    let cur = fields.doc.first_child(parent)
+    while cur is .Some(node) {
+        found.push(node)
+        cur = fields.doc.next_child(parent, node)
+    }
+    found
+}
+
+/// Whether `node` is a scalar written without quotes, which YAML reads as a
+/// number, a boolean or null when it looks like one.
+pub fn Fields.is_plain(fields: Fields, node: yaml.NodeId) -> bool {
+    fields.doc.kind(node) == .Scalar && fields.doc.scalar_style(node) == .Plain
+}
+
+/// Appends the value at `node` as JSON: what a YAML value is when it's sent
+/// to a model's endpoint.
+pub fn Fields.push_json(fields: Fields, node: yaml.NodeId, mut out: std.bytes.Bytes) {
+    let doc = fields.doc
+    match doc.kind(node) {
+        .Map => {
+            out.push_byte('{')
+            let key = true
+            let first = true
+            for child in fields.children(node) {
+                if key {
+                    if !first { out.push_byte(',') }
+                    std.json.push_str(mut out, doc.as_str(child) ?? "")
+                    out.push_byte(':')
+                } else {
+                    fields.push_json(child, mut out)
+                }
+                first = false
+                key = !key
+            }
+            out.push_byte('}')
+        },
+        .Seq => {
+            out.push_byte('[')
+            let first = true
+            for child in fields.children(node) {
+                if !first { out.push_byte(',') }
+                fields.push_json(child, mut out)
+                first = false
+            }
+            out.push_byte(']')
+        },
+        .Scalar => fields.push_scalar_json(node, mut out),
+        .Doc | .Alias => out.push_str("null"),
+    }
+}
+
+priv fn Fields.push_scalar_json(fields: Fields, node: yaml.NodeId, mut out: std.bytes.Bytes) {
+    let doc = fields.doc
+    if !fields.is_plain(node) {
+        std.json.push_str(mut out, doc.as_str(node) ?? "")
+    } else if doc.is_null(node) {
+        out.push_str("null")
+    } else if doc.as_bool(node) is .Some(flag) {
+        out.push_str(if flag { "true" } else { "false" })
+    } else if doc.as_i64(node) is .Some(whole) {
+        out.push_i64(whole)
+    } else if doc.as_u64(node) is .Some(whole) {
+        out.push_u64(whole)
+    } else if doc.as_f64(node) is .Some(number) {
+        out.push_str("$number")
+    } else {
+        std.json.push_str(mut out, doc.as_str(node) ?? "")
+    }
+}

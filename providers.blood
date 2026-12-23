@@ -1,0 +1,165 @@
+/// Presets for the services and servers that answer System One questions.
+/// Any key can be overridden in .judgelint.yml, and a provider not listed
+/// works by setting api_base (and model, path, protocol, auth as needed).
+///
+/// auth is bearer, basic (user "token", for Databricks), none, or
+/// header:<name> (Microsoft Foundry's api-key). A preset with no api_key_env
+/// sends no credentials unless you set one.
+///
+/// `$${VAR}` in api_base or path reads the environment; {model} in path is
+/// the model id. batch_size is the provider's most questions per request.
+/// Prices are USD per million input tokens, by model (OpenRouter reports
+/// each request's cost instead). needs says what a preset can't fill in.
+namespace judgelint
+
+/// What a model costs, per million input tokens.
+pub struct Price {
+    model: str
+    usd: f64
+}
+
+/// One provider's settings.
+pub struct Preset {
+    name: str
+    api_base: Option<str> = .None
+    api_key_env: Option<str> = .None
+    model: Option<str> = .None
+    path: Option<str> = .None
+    protocol: Option<Protocol> = .None
+    auth: Option<str> = .None
+    batch_size: Option<u64> = .None
+    needs: Option<str> = .None
+    prices: Vec<Price> = []
+}
+
+/// Every preset, in the order `judgelint providers` lists them.
+pub fn presets() -> Vec<Preset> {
+    [
+        Preset {
+            name: "typesafe",
+            api_base: .Some("https://api.typesafe.ai"),
+            api_key_env: .Some("TYPESAFE_API_KEY"),
+            model: .Some("jev-latest"),
+            prices: [Price { model: "jev-latest", usd: 0.042 }, Price { model: "jev-preview", usd: 0.042 }],
+        },
+        Preset {
+            name: "openrouter",
+            api_base: .Some("https://openrouter.ai/api"),
+            api_key_env: .Some("OPENROUTER_API_KEY"),
+            model: .Some("typesafe/jev-1.13"),
+        },
+        Preset {
+            name: "celeris",
+            api_base: .Some("https://inference.celeris.ai/celeris-1-decision"),
+            api_key_env: .Some("CELERIS_API_KEY"),
+            model: .Some("celeris-1-decision"),
+            prices: [Price { model: "celeris-1-decision", usd: 0.04 }],
+        },
+        Preset {
+            name: "cloudflare",
+            api_base: .Some("https://api.cloudflare.com/client/v4/accounts/$${CLOUDFLARE_ACCOUNT_ID}/ai/run"),
+            path: .Some("/@cf/cloudflare/{model}"),
+            api_key_env: .Some("CLOUDFLARE_API_TOKEN"),
+            model: .Some("clef"),
+            batch_size: .Some(64),
+            prices: [Price { model: "clef", usd: 0.24 }],
+        },
+        Preset {
+            name: "openai",
+            api_base: .Some("https://api.openai.com"),
+            path: .Some("/v1/decisions"),
+            protocol: .Some(.Decisions),
+            api_key_env: .Some("OPENAI_API_KEY"),
+            model: .Some("gpt-6-luna"),
+            prices: [Price { model: "gpt-6-luna", usd: 0.10 }],
+        },
+        Preset {
+            name: "perplexity",
+            api_base: .Some("https://api.perplexity.ai"),
+            path: .Some("/v1/decisions"),
+            api_key_env: .Some("PERPLEXITY_API_KEY"),
+            model: .Some("pplx-decider-latest"),
+            batch_size: .Some(128),
+            prices: [
+                Price { model: "pplx-decider-latest", usd: 0.02 },
+                Price { model: "pplx-decider-flash-latest", usd: 0.01 },
+            ],
+        },
+        Preset {
+            name: "vercel",
+            api_base: .Some("https://ai-gateway.vercel.sh/typesafe"),
+            api_key_env: .Some("AI_GATEWAY_API_KEY"),
+            model: .Some("typesafe-ai/jev"),
+        },
+        Preset {
+            name: "digitalocean",
+            api_base: .Some("https://inference.do-ai.run"),
+            api_key_env: .Some("MODEL_ACCESS_KEY"),
+            model: .Some("typesafe-jev-1.13.0"),
+        },
+        Preset {
+            name: "upstage",
+            api_base: .Some("https://api.upstage.ai"),
+            api_key_env: .Some("UPSTAGE_API_KEY"),
+            model: .Some("solar-decide"),
+        },
+        Preset {
+            name: "hanzo",
+            api_base: .Some("https://api.hanzo.ai"),
+            path: .Some("/v1/decisions"),
+            api_key_env: .Some("HANZO_API_KEY"),
+            model: .Some("kai"),
+            batch_size: .Some(100),
+            prices: [Price { model: "kai", usd: 0.021 }],
+        },
+        Preset {
+            name: "foundry",
+            path: .Some("/providers/microsoft/v1/systemone"),
+            auth: .Some("header:api-key"),
+            api_key_env: .Some("AZURE_API_KEY"),
+            needs: .Some("api_base (your Foundry resource endpoint) and model (your deployment name)"),
+        },
+        Preset {
+            name: "databricks",
+            path: .Some("/ai-gateway/typesafe/v1/systemone"),
+            auth: .Some("basic"),
+            api_key_env: .Some("DATABRICKS_TOKEN"),
+            needs: .Some("api_base (https://<workspace host>) and model (a Unity Catalog name)"),
+        },
+        Preset {
+            name: "ollama",
+            api_base: .Some("http://localhost:11434"),
+            batch_size: .Some(64),
+            needs: .Some("model (a decision model you've pulled)"),
+        },
+        Preset { name: "llamacpp", api_base: .Some("http://localhost:8080") },
+        Preset {
+            name: "vllm",
+            api_base: .Some("http://localhost:8000"),
+            batch_size: .Some(64),
+            needs: .Some("model (the model the server runs)"),
+        },
+        Preset {
+            name: "litellm",
+            api_base: .Some("http://localhost:4000"),
+            api_key_env: .Some("LITELLM_API_KEY"),
+            needs: .Some("model (a decision model routed by your proxy)"),
+        },
+    ]
+}
+
+/// The preset named `name`.
+pub fn Preset.find(name: str) -> Option<Preset> {
+    for preset in move presets() {
+        if preset.name == name { return .Some(preset) }
+    }
+    .None
+}
+
+/// What `model` costs with this preset, when the preset says.
+pub fn Preset.price_of(preset: Preset, model: str) -> Option<f64> {
+    for price in preset.prices {
+        if price.model == model { return .Some(price.usd) }
+    }
+    .None
+}

@@ -1,0 +1,151 @@
+/// Tests for .judgelint.yml and the endpoints it names.
+namespace judgelint
+
+/// The config a .judgelint.yml of `yaml` gives, with --model `model`.
+priv fn config_of(yaml: str, model: Option<str>) -> Config needs { std.sys.Env } fails { BadYaml, BadPattern, ConfigError } {
+    Config.parse(.Some(yaml.clone()), CONFIG_FILE, model)?
+}
+
+/// The endpoint a model entry written as `yaml` gives.
+priv fn endpoint_of(yaml: str) -> Endpoint needs { std.sys.Env } fails { BadYaml, BadPattern, ConfigError } {
+    let config = config_of("models: [$yaml]\n", .None)?
+    config.models.pop() ?? fail ConfigError.NoModels
+}
+
+priv fn config_labels(config: Config) -> Vec<str> {
+    [m.label() for m in config.models]
+}
+
+priv fn is_close(a: f64, b: f64) -> bool {
+    (a - b).abs() < 1e-9
+}
+
+test "defaults to jev on typesafe" {
+    provide { std.sys.Env.Test } {
+        let config = config_of("", .None)?
+        let jev = config.models[0]
+        assert config_labels(config) == ["typesafe:jev-latest"]
+        assert jev.api_base == .Some("https://api.typesafe.ai")
+        assert jev.api_key_env == .Some("TYPESAFE_API_KEY")
+        assert jev.price_per_million == .Some(0.042)
+        assert is_close(config.threshold, 0.7) && is_close(config.warn_at(), 0.4) && is_close(config.max_cost_usd, 1.0)
+    }
+}
+
+test "models as provider and model" {
+    provide { std.sys.Env.Test } {
+        let yaml = "models: [typesafe, \"cloudflare:clef\", \"openrouter:typesafe/jev-1.13\"]\nthreshold: 0.6\n"
+        let config = config_of(yaml, .None)?
+        assert config_labels(config) == ["typesafe:jev-latest", "cloudflare:clef", "openrouter:typesafe/jev-1.13"]
+        assert is_close(config.threshold, 0.6) && is_close(config.warn_at(), 0.3)
+        assert config.label() == "typesafe:jev-latest + cloudflare:clef + openrouter:typesafe/jev-1.13"
+    }
+}
+
+test "the model flag replaces the file's models" {
+    provide { std.sys.Env.Test } {
+        let config = config_of("models: [typesafe, cloudflare]\nthreshold: 0.6\n", .Some("openai"))?
+        assert config_labels(config) == ["openai:gpt-6-luna"]
+        assert is_close(config.threshold, 0.6)
+    }
+}
+
+test "a custom endpoint" {
+    provide { std.sys.Env.Test } {
+        let custom = endpoint_of("{api_base: \"https://gateway.example.com\", model: decider, auth: none, protocol: decisions, price_per_million: 0.5, batch_size: 8}")?
+        assert custom.label() == "custom:decider"
+        assert custom.protocol == .Decisions && custom.auth == .None && custom.batch_size == 8
+        assert custom.price_per_million == .Some(0.5)
+    }
+}
+
+test "presets fill protocol, path, auth and limits" {
+    provide { std.sys.Env.Test } {
+        let openai = endpoint_of("{provider: openai}")?
+        assert openai.protocol == .Decisions && openai.path == "/v1/decisions" && openai.auth == .Bearer
+
+        // Perplexity takes System One bodies at /v1/decisions.
+        let perplexity = endpoint_of("{provider: perplexity}")?
+        assert perplexity.protocol == .SystemOne && perplexity.path == "/v1/decisions"
+
+        let cloudflare = endpoint_of("{provider: cloudflare}")?
+        assert cloudflare.path == "/@cf/cloudflare/{model}"
+        assert cloudflare.batch_size == 64
+        // The client expands it when it sends.
+        assert (cloudflare.api_base ?? "").contains("$${CLOUDFLARE_ACCOUNT_ID}")
+
+        assert endpoint_of("{provider: typesafe, model: some-new-jev}")?.price_per_million == .None
+    }
+}
+
+test "rejects unknown keys and bad values" {
+    provide { std.sys.Env.Test } {
+        for yaml in [
+            "provider: typesafe\n",
+            "threshold: high\n",
+            "threshold: 2\n",
+            "models: []\n",
+            "models: [{modle: x}]\n",
+            "models: [{auth: sideways}]\n",
+            "models: [{auth: \"header:\"}]\n",
+            "models: [{auth: \"header:two words\"}]\n",
+            "models: [{price_per_million: -1}]\n",
+            "models: [{batch_size: 0}]\n",
+            "models: [[typesafe]]\n",
+        ] {
+            let loaded: Option<Config> = try config_of(yaml, .None)
+            assert loaded.is_none()
+        }
+    }
+}
+
+test "numbers in exponent form" {
+    provide { std.sys.Env.Test } {
+        assert is_close(config_of("max_cost_usd: 1.0e-07\n", .None)?.max_cost_usd, 1e-7)
+    }
+}
+
+test "a preset moved elsewhere loses its key and its cache" {
+    provide { std.sys.Env.Test } {
+        let preset = endpoint_of("typesafe")?
+        let moved = endpoint_of("{provider: typesafe, api_base: \"https://elsewhere.example\"}")?
+        assert moved.api_key_env == .None
+        assert preset.cache_label == "typesafe/jev-latest"
+        assert moved.cache_label == "typesafe/jev-latest /v1/systemone SystemOne {} {}"
+        let named = endpoint_of("{provider: typesafe, api_base: \"https://elsewhere.example\", api_key_env: MINE}")?
+        assert named.api_key_env == .Some("MINE")
+        let same = endpoint_of("{provider: typesafe, api_base: \"https://api.typesafe.ai\"}")?
+        assert same.cache_label == preset.cache_label
+    }
+}
+
+test "a custom endpoint's cache label is written the way the Rust version wrote it" {
+    provide { std.sys.Env.Test } {
+        let custom = endpoint_of("{provider: typesafe, headers: {X-B: \"two\\n\", x-a: one}, provider_options: {effort: low, top: 0.50, n: 3, deep: {on: true, list: [1, null]}}}")?
+        assert custom.cache_label == "typesafe/jev-latest /v1/systemone SystemOne {\"effort\":\"low\",\"top\":0.5,\"n\":3,\"deep\":{\"on\":true,\"list\":[1,null]}} {\"X-B\": \"two\\n\", \"x-a\": \"one\"}"
+        assert !custom.as_preset
+    }
+}
+
+test "servers on this machine cost nothing" {
+    provide { std.sys.Env.Test } {
+        for local in ["http://localhost:8080", "http://127.0.0.1", "http://[::1]:1/v1", "https://user@localhost"] {
+            assert is_local(local)
+        }
+        for remote in ["https://api.typesafe.ai", "http://localhost.example.com", "http://10.0.0.1", "http://127.example.com"] {
+            assert !is_local(remote)
+        }
+        assert endpoint_of("{api_base: \"http://localhost:8080\", model: m}")?.price_per_million == .Some(0.0)
+        assert endpoint_of("{api_base: \"https://gateway.example.com\", model: m}")?.price_per_million == .None
+    }
+}
+
+test "a reference to the environment is expanded, and must be set" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("ACCOUNT", "a1")
+        assert expand_env("https://x/$${ACCOUNT}/run/$${ACCOUNT}")? == "https://x/a1/run/a1"
+        assert expand_env("plain $ {x} $${not closed")? == "plain $ {x} $${not closed"
+        let unset = try expand_env("https://x/$${MISSING}")
+        assert unset is .Err(Unset { name: "MISSING", .. })
+    }
+}

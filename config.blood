@@ -1,0 +1,444 @@
+/// .judgelint.yml, which is optional: which models to ask, the threshold,
+/// files to ignore, and a spending limit. Everything else has a fixed value.
+///
+/// ```yaml
+/// models: [typesafe, cloudflare:clef]   # ask both and average
+/// threshold: 0.7
+/// ignore: ["vendor/**"]
+/// max_cost_usd: 1.00
+/// ```
+namespace judgelint
+
+pub const CONFIG_FILE: str = ".judgelint.yml"
+pub const RULES_DIR: str = ".judgelint/rules"
+pub const CACHE_FILE: str = ".judgelint/cache.bin"
+pub const WINDOW_LINES: u64 = 40
+pub const TIMEOUT_SECONDS: u64 = 30
+pub const RETRIES: u64 = 3
+/// Answers this far below the threshold, or less, are uncertain: reported, never failing.
+priv const UNCERTAIN_BAND: f64 = 0.3
+
+/// A setting with a value judgelint can't use.
+pub enum ConfigError {
+    NoModels
+    BadThreshold
+    /// A model entry that is neither a name nor a mapping.
+    BadEntry
+    BadProtocol { name: str }
+    /// A limit set to zero.
+    BadCount { key: str }
+    BadAuth { text: str }
+    BadPrice
+}
+
+/// What the user is told.
+pub fn ConfigError.message(error: ConfigError) -> str {
+    match error {
+        .NoModels => "models needs at least one model",
+        .BadThreshold => "threshold must be a number between 0 and 1",
+        .BadEntry => "models: each model is a provider name or a mapping",
+        .BadProtocol { name } => "models: protocol is system_one or decisions, not $name",
+        .BadCount { key } => "models: $key must be at least 1",
+        .BadAuth { text } => "auth is bearer, basic, none, or header:<name>, not $text",
+        .BadPrice => "models: price_per_million must be a number, 0 or more",
+    }
+}
+
+/// An environment variable a setting refers to and nothing sets.
+pub struct Unset {
+    name: str
+    used_in: str
+}
+
+/// What the user is told.
+pub fn Unset.message(unset: Unset) -> str {
+    "Set ${unset.name} (used in ${unset.used_in})"
+}
+
+priv fn is_name_byte(b: u8, first: bool) -> bool {
+    b == '_' || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (!first && b >= '0' && b <= '9')
+}
+
+/// Where the variable name that opens at `from` ends, when `}` closes it.
+priv fn reference_end(value: str, from: u64) -> Option<u64> {
+    let at = from
+    while at < value.len() && is_name_byte(value.byte(at), at == from) { at += 1 }
+    if at > from && at < value.len() && value.byte(at) == '}' { .Some(at) } else { .None }
+}
+
+/// `value` with each `$${VAR}` replaced by the environment's value, so a URL
+/// can carry an account id. The client expands when it sends, so commands
+/// that make no request don't need every variable set.
+pub fn expand_env(value: str) -> str needs { std.sys.Env } fails { Unset } {
+    let out = ""
+    let at = 0
+    while at < value.len() {
+        let open = value.find_from("$${", at) ?? break
+        let Some(close) = reference_end(value, open + 2) else {
+            out.push(value[at..open + 2])
+            at = open + 2
+            continue
+        }
+        let name = value[open + 2..close].clone()
+        let found = std.sys.Env.var(name) ?? ""
+        if found.is_empty() { fail Unset { name, used_in: value.clone() } }
+        out.push(value[at..open])
+        out.push(found)
+        at = close + 1
+    }
+    out.push(value[at..])
+    out
+}
+
+/// Whether a URL is on this machine: localhost, or a loopback address like
+/// 127.0.0.1 or ::1.
+pub fn is_local(url: str) -> bool {
+    let parsed = std.url.parse(url) catch { std.Malformed { .. } => return false }
+    let host = parsed.host.strip_prefix("[") ?? parsed.host
+    let host = host.strip_suffix("]") ?? host
+    if host == "localhost" { return true }
+    match std.sys.IpAddr.parse(host) catch { std.Malformed { .. } => return false } {
+        .V4(ip) => ip.octets()[0] == 127,
+        .V6(ip) => ip == std.sys.Ipv6Addr.LOCALHOST,
+    }
+}
+
+/// Whether an endpoint's address, once expanded, is on this machine. One
+/// that can't be expanded yet isn't known to be.
+priv fn is_local_base(api_base: Option<str>) -> bool needs { std.sys.Env } {
+    let Some(base) = api_base else { return false }
+    let expanded: Option<str> = try expand_env(base)
+    if expanded is .Some(url) { is_local(url) } else { false }
+}
+
+/// How a request carries the key.
+@derive(Eq)
+pub enum Auth {
+    Bearer
+    /// Basic, with the user "token", as Databricks takes it.
+    Basic
+    None
+    /// In a header of its own, like api-key.
+    Header { name: str }
+}
+
+/// The auth a config names.
+pub fn Auth.parse(text: str) -> Auth fails { ConfigError } {
+    match text {
+        "bearer" => .Bearer,
+        "basic" => .Basic,
+        "none" => .None,
+        _ => {
+            let name = text.strip_prefix("header:") ?? fail .BadAuth { text: text.clone() }
+            http.validate_header_name(name) catch { _ => fail .BadAuth { text: text.clone() } }
+            .Header { name: std.text.ascii_lower_str(name) }
+        },
+    }
+}
+
+/// A header an endpoint is sent with every request.
+pub struct ExtraHeader {
+    name: str
+    value: str
+}
+
+/// One member of provider_options, its value already JSON.
+pub struct JsonMember {
+    name: str
+    json: str
+}
+
+/// A model entry as it's written, before a preset fills the gaps.
+priv struct ModelSettings {
+    provider: Option<str> = .None
+    model: Option<str> = .None
+    api_base: Option<str> = .None
+    path: Option<str> = .None
+    protocol: Option<Protocol> = .None
+    auth: Option<str> = .None
+    api_key_env: Option<str> = .None
+    headers: Vec<ExtraHeader> = []
+    provider_options: Vec<JsonMember> = []
+    price_per_million: Option<f64> = .None
+    batch_size: Option<u64> = .None
+    max_state_tokens: Option<u64> = .None
+    max_request_tokens: Option<u64> = .None
+}
+
+priv const MODEL_KEYS: [str; 13] = [
+    "provider", "model", "api_base", "path", "protocol", "auth", "api_key_env", "headers", "provider_options",
+    "price_per_million", "batch_size", "max_state_tokens", "max_request_tokens",
+]
+
+/// One model to ask, and how to reach it: a provider preset and model id
+/// ("typesafe", "cloudflare:clef", "openrouter:typesafe/jev-1.13"), or a
+/// mapping.
+pub struct Endpoint {
+    provider: str
+    model: Option<str>
+    api_base: Option<str>
+    path: str
+    protocol: Protocol
+    auth: Auth
+    api_key_env: Option<str>
+    headers: Vec<ExtraHeader>
+    provider_options: Vec<JsonMember>
+    price_per_million: Option<f64>
+    batch_size: u64
+    max_state_tokens: u64
+    max_request_tokens: u64
+    needs: Option<str>
+    /// What its answers are cached under: the provider and model, plus how
+    /// it's asked when that isn't the preset's way, in which case the
+    /// client adds the address it resolves to.
+    cache_label: str
+    /// Asked the preset's way, at the preset's address.
+    as_preset: bool
+}
+
+/// The settings a name gives: "provider" or "provider:model".
+priv fn settings_from_name(text: str) -> ModelSettings {
+    let colon = text.find(":") ?? text.len()
+    let provider = text[..colon]
+    let model = if colon < text.len() { text[colon + 1..] } else { "" }
+    ModelSettings {
+        provider: if provider.is_empty() { .None } else { .Some(provider.clone()) },
+        model: if model.is_empty() { .None } else { .Some(model.clone()) },
+    }
+}
+
+/// The headers of the mapping at `key`, in name order, the last of a name kept.
+priv fn extra_headers(fields: Fields, entry: yaml.NodeId) -> Vec<ExtraHeader> fails { BadYaml } {
+    let map = fields.mapping(.Some(entry), "headers")? ?? return []
+    let found: Vec<ExtraHeader> = []
+    for name in move fields.keys(map) {
+        let value = fields.text(.Some(map), name)? ?? ""
+        found.retain { header => header.name != name }
+        found.push(ExtraHeader { name, value })
+    }
+    found.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    found
+}
+
+/// The members of provider_options, in the order written.
+priv fn provider_options(fields: Fields, entry: yaml.NodeId) -> Vec<JsonMember> fails { BadYaml } {
+    let map = fields.mapping(.Some(entry), "provider_options")? ?? return []
+    let found: Vec<JsonMember> = []
+    let json = std.bytes.Bytes.new()
+    for name in move fields.keys(map) {
+        json.clear()
+        if fields.doc.get(map, name) is .Some(value) { fields.push_json(value, mut json) }
+        let member = JsonMember { name, json: json.to_str() ?? "null" }
+        let known = found.find_index({ other => other.name == member.name })
+        if known is .Some(at) { found[at] = member } else { found.push(member) }
+    }
+    found
+}
+
+priv fn settings_from_mapping(fields: Fields, entry: yaml.NodeId) -> ModelSettings fails { BadYaml, ConfigError } {
+    fields.allow_only(entry, MODEL_KEYS)?
+    let at: Option<yaml.NodeId> = .Some(entry)
+    let protocol: Option<Protocol> = match fields.text(at, "protocol")? {
+        .Some(name) => .Some(Protocol.from_name(name) ?? fail .BadProtocol { name }),
+        .None => .None,
+    }
+    ModelSettings {
+        provider: fields.text(at, "provider")?,
+        model: fields.text(at, "model")?,
+        api_base: fields.text(at, "api_base")?,
+        path: fields.text(at, "path")?,
+        protocol,
+        auth: fields.text(at, "auth")?,
+        api_key_env: fields.text(at, "api_key_env")?,
+        headers: extra_headers(fields, entry)?,
+        provider_options: provider_options(fields, entry)?,
+        price_per_million: fields.number(at, "price_per_million")?,
+        batch_size: fields.count(at, "batch_size")?,
+        max_state_tokens: fields.count(at, "max_state_tokens")?,
+        max_request_tokens: fields.count(at, "max_request_tokens")?,
+    }
+}
+
+/// `text` the way Rust's `{:?}` writes a string, which is part of the name
+/// cached answers are filed under.
+priv fn push_rust_debug(mut out: std.bytes.Bytes, text: str) {
+    out.push_byte('"')
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            0 => out.push_str("\\0"),
+            _ => if c < 0x20 || c == 0x7f {
+                out.push_str("\\u{")
+                out.push_hex(c.to_u64(), 0, .Lower)
+                out.push_byte('}')
+            } else {
+                out.push_scalar(c)
+            },
+        }
+    }
+    out.push_byte('"')
+}
+
+/// What an endpoint that isn't asked its preset's way is cached under. The
+/// Rust version wrote this with its own formatting, and the cache is shared.
+priv fn custom_cache_label(own: str, path: str, protocol: Protocol, settings: ModelSettings) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("$own $path ${protocol.label()} {")
+    let first = true
+    for member in settings.provider_options {
+        if !first { out.push_byte(',') }
+        first = false
+        std.json.push_str(mut out, member.name)
+        out.push_byte(':')
+        out.push_str(member.json)
+    }
+    out.push_str("} {")
+    first = true
+    for header in settings.headers {
+        if !first { out.push_str(", ") }
+        first = false
+        push_rust_debug(mut out, header.name)
+        out.push_str(": ")
+        push_rust_debug(mut out, header.value)
+    }
+    out.push_byte('}')
+    out.to_str() ?? own.clone()
+}
+
+/// `own`, or the preset's when the entry doesn't say.
+priv fn own_or<T>(move own: Option<T>, move preset: Option<T>) -> Option<T> {
+    if own.is_some() { own } else { preset }
+}
+
+/// `own`, or else the preset's, or else `fallback`, which must be at least 1.
+priv fn limit(own: Option<u64>, preset: Option<u64>, fallback: u64, key: str) -> u64 fails { ConfigError } {
+    let n = own ?? preset ?? fallback
+    if n == 0 { fail .BadCount { key: key.clone() } }
+    n
+}
+
+priv fn endpoint_from_settings(move settings: ModelSettings) -> Endpoint needs { std.sys.Env } fails { ConfigError } {
+    let provider = settings.provider.clone() ?? "custom"
+    let found = Preset.find(provider)
+    let known = found.is_some()
+    // A provider with no preset fills nothing in.
+    let preset = found ?? Preset { name: provider.clone() }
+    let model = own_or(settings.model.clone(), preset.model.clone())
+    let api_base = own_or(settings.api_base.clone(), preset.api_base.clone())
+    // A preset's prices are per model; another model has no price unless
+    // the entry gives one, and its cost shows as unknown. A server on this
+    // machine costs nothing.
+    let free: Option<f64> = if is_local_base(api_base) { .Some(0.0) } else { .None }
+    let price_per_million = own_or(own_or(settings.price_per_million, preset.price_of(model.clone() ?? "")), free)
+    if price_per_million is .Some(price) && !(price.is_finite() && price >= 0.0) { fail .BadPrice }
+    let auth = Auth.parse(settings.auth.clone() ?? preset.auth.clone() ?? "bearer")?
+    // A preset's key goes only to the preset's own address, and its
+    // answers are cached apart from those of anything else.
+    let moved = settings.api_base.is_some() && settings.api_base != preset.api_base
+    let as_preset = known && !moved && settings.path.is_none() && settings.protocol.is_none()
+        && settings.provider_options.is_empty() && settings.headers.is_empty()
+    let preset_key: Option<str> = if moved { .None } else { preset.api_key_env.clone() }
+    let path = settings.path.clone() ?? preset.path.clone() ?? "/v1/systemone"
+    let protocol = settings.protocol ?? preset.protocol ?? .SystemOne
+    let own_label = "$provider/${model.clone() ?? ""}"
+    let cache_label = if as_preset { own_label } else { custom_cache_label(own_label, path, protocol, settings) }
+    Endpoint {
+        api_base,
+        path,
+        protocol,
+        auth,
+        api_key_env: own_or(settings.api_key_env.clone(), preset_key),
+        cache_label,
+        as_preset,
+        price_per_million,
+        batch_size: limit(settings.batch_size, preset.batch_size, 32, "batch_size")?,
+        // A request's state plus its widest question, and a whole request:
+        // Jev's 32k and 64k token limits, with room for the estimate to be off.
+        max_state_tokens: limit(settings.max_state_tokens, .None, 30_000, "max_state_tokens")?,
+        max_request_tokens: limit(settings.max_request_tokens, .None, 60_000, "max_request_tokens")?,
+        needs: preset.needs.clone(),
+        headers: std.mem.take(mut settings.headers),
+        provider_options: std.mem.take(mut settings.provider_options),
+        provider,
+        model,
+    }
+}
+
+/// The endpoint a name gives: "provider" or "provider:model".
+pub fn Endpoint.from_name(text: str) -> Endpoint needs { std.sys.Env } fails { ConfigError } {
+    endpoint_from_settings(move settings_from_name(text))?
+}
+
+/// The endpoint one entry of `models` gives: a name, or a mapping.
+pub fn Endpoint.from_entry(fields: Fields, entry: yaml.NodeId) -> Endpoint
+    needs { std.sys.Env } fails { BadYaml, ConfigError } {
+    match fields.doc.kind(entry) {
+        .Scalar => Endpoint.from_name(fields.doc.as_str(entry) ?? "")?,
+        .Map => endpoint_from_settings(move settings_from_mapping(fields, entry)?)?,
+        _ => fail ConfigError.BadEntry,
+    }
+}
+
+/// The provider and model, as the user names them.
+pub fn Endpoint.label(endpoint: Endpoint) -> str {
+    "${endpoint.provider}:${endpoint.model.clone() ?? ""}"
+}
+
+/// The key to send, when the endpoint names a variable and it's set.
+pub fn Endpoint.api_key(endpoint: Endpoint) -> Option<str> needs { std.sys.Env } {
+    let name = endpoint.api_key_env.clone()?
+    if name.is_empty() { return .None }
+    let key = std.sys.Env.var(name)?
+    if key.is_empty() { .None } else { .Some(key) }
+}
+
+/// What a run is set up to do.
+pub struct Config {
+    models: Vec<Endpoint>
+    threshold: f64
+    ignore: Patterns
+    max_cost_usd: f64
+}
+
+/// The config in `text`, the contents of `file`, or the defaults when there
+/// is no file. `model`, from --model, replaces the file's models.
+pub fn Config.parse(text: Option<str>, file: str, model: Option<str>) -> Config
+    needs { std.sys.Env } fails { BadYaml, BadPattern, ConfigError } {
+    let fields = Fields.parse(text ?? "", file)?
+    if fields.root is .Some(root) { fields.allow_only(root, ["models", "threshold", "ignore", "max_cost_usd"])? }
+    let models: Vec<Endpoint> = []
+    if model is .Some(name) {
+        models.push(Endpoint.from_name(name)?)
+    } else if fields.value(fields.root, "models") is .Some(entries) {
+        if fields.doc.kind(entries) == .Seq {
+            for entry in fields.children(entries) { models.push(Endpoint.from_entry(fields, entry)?) }
+        } else {
+            models.push(Endpoint.from_entry(fields, entries)?)
+        }
+    } else {
+        models.push(Endpoint.from_name("typesafe")?)
+    }
+    if models.is_empty() { fail ConfigError.NoModels }
+    let threshold = fields.number(fields.root, "threshold")? ?? 0.7
+    if !(threshold >= 0.01 && threshold <= 1.0) { fail ConfigError.BadThreshold }
+    Config {
+        models,
+        threshold,
+        ignore: Patterns.new(fields.list(fields.root, "ignore")? ?? [])?,
+        max_cost_usd: fields.number(fields.root, "max_cost_usd")? ?? 1.0,
+    }
+}
+
+/// The probability at which an answer is reported as uncertain.
+pub fn Config.warn_at(config: Config) -> f64 {
+    std.num.max(config.threshold - UNCERTAIN_BAND, 0.0)
+}
+
+/// The models, as the user names them.
+pub fn Config.label(config: Config) -> str {
+    std.text.join([m.label() for m in config.models], " + ")
+}
