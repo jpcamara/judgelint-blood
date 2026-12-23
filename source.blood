@@ -90,7 +90,7 @@ pub fn push_numbered(mut out: std.bytes.Bytes, text: [u8], mut scan: Scan) {
 }
 
 /// Appends ranges of `size` lines that cover a file of `line_count` lines.
-pub fn push_windows(line_count: u64, size: u64, mut into: Vec<Lines>) {
+pub fn push_windows(mut into: Vec<Lines>, line_count: u64, size: u64) {
     let first = 1
     while first <= line_count {
         into.push(Lines { first, last: std.num.min(first + size - 1, line_count) })
@@ -160,7 +160,7 @@ pub fn push_file(mut out: std.bytes.Bytes, shown: str, text: [u8], mut scan: Sca
 /// a format that's never code, or with files that add up to more than one
 /// file can be. Then only its name is appended.
 pub fn push_directory(
-    project: Project, source: Source, changed: bool, mut out: std.bytes.Bytes, mut scan: Scan, mut text: std.bytes.Bytes,
+    mut out: std.bytes.Bytes, project: Project, source: Source, changed: bool, mut scan: Scan, mut text: std.bytes.Bytes,
 ) -> Option<Vec<str>>
     needs { std.sys.Fs, std.sys.Process, std.os.Libc }
     fails { Project.Error }
@@ -195,7 +195,7 @@ pub fn push_directory(
 
 /// Appends the files a source was planned with, read again; one in `held`
 /// by its name there. Fails when one can no longer be sent.
-pub fn Source.push_again(source: Source, project: Project, held: Option<Held>, mut out: std.bytes.Bytes, mut text: std.bytes.Bytes)
+pub fn Source.push_again(source: Source, mut out: std.bytes.Bytes, project: Project, held: Option<Held>, mut text: std.bytes.Bytes)
     needs { std.sys.Fs, std.sys.Process, std.os.Libc }
     fails { Project.Error }
 {

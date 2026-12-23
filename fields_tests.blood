@@ -52,6 +52,6 @@ test "typed reads refuse a number where text goes, and text where a number goes"
 test "a value goes out as the JSON the Rust version sent" {
     let fields = Fields.parse("options: {on: yes, n: 1_000, low: -0x10, f: 1e3, big: 1e16, s: \"5\", none: ~, list: [1.5, a]}\n", "c.yml")?
     let out = std.bytes.Bytes.new()
-    if fields.value(fields.root, "options") is .Some(node) { fields.push_json(node, mut out) }
+    if fields.value(fields.root, "options") is .Some(node) { fields.push_json(mut out, node) }
     assert out.to_str()? == "{\"on\":true,\"n\":1000,\"low\":-16,\"f\":1000.0,\"big\":1e16,\"s\":\"5\",\"none\":null,\"list\":[1.5,\"a\"]}"
 }

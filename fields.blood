@@ -307,7 +307,7 @@ pub fn Fields.is_contained(fields: Fields, node: yaml.NodeId) -> bool {
 
 /// Appends the value at `node` as JSON: what a YAML value is when it's sent
 /// to a model's endpoint.
-pub fn Fields.push_json(fields: Fields, node: yaml.NodeId, mut out: std.bytes.Bytes) {
+pub fn Fields.push_json(fields: Fields, mut out: std.bytes.Bytes, node: yaml.NodeId) {
     let doc = fields.doc
     match doc.kind(node) {
         .Map => {
@@ -320,7 +320,7 @@ pub fn Fields.push_json(fields: Fields, node: yaml.NodeId, mut out: std.bytes.By
                     std.json.push_str(mut out, doc.as_str(child) ?? "")
                     out.push_byte(':')
                 } else {
-                    fields.push_json(child, mut out)
+                    fields.push_json(mut out, child)
                 }
                 first = false
                 key = !key
@@ -332,18 +332,18 @@ pub fn Fields.push_json(fields: Fields, node: yaml.NodeId, mut out: std.bytes.By
             let first = true
             for child in fields.children(node) {
                 if !first { out.push_byte(',') }
-                fields.push_json(child, mut out)
+                fields.push_json(mut out, child)
                 first = false
             }
             out.push_byte(']')
         },
-        .Scalar => fields.push_scalar_json(node, mut out),
+        .Scalar => fields.push_scalar_json(mut out, node),
         .Doc | .Alias => out.push_str("null"),
     }
 }
 
 /// Appends a scalar as the JSON value its YAML reads as.
-priv fn Fields.push_scalar_json(fields: Fields, node: yaml.NodeId, mut out: std.bytes.Bytes) {
+priv fn Fields.push_scalar_json(fields: Fields, mut out: std.bytes.Bytes, node: yaml.NodeId) {
     match fields.plain(node) {
         .Null => out.push_str("null"),
         .Flag { on } => out.push_str(if on { "true" } else { "false" }),

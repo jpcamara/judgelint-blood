@@ -218,7 +218,7 @@ priv fn settings_from_name(text: str) -> ModelSettings {
     }
 }
 
-/// The headers of the mapping at `key`, in name order, the last of a name kept.
+/// The headers `entry` sets, in name order, the last of a name kept.
 priv fn extra_headers(fields: Fields, entry: yaml.NodeId) -> Vec<ExtraHeader> fails { BadYaml } {
     let map = fields.mapping(.Some(entry), "headers")? ?? return []
     let found: Vec<ExtraHeader> = []
@@ -240,7 +240,7 @@ priv fn provider_options(fields: Fields, entry: yaml.NodeId) -> Vec<JsonMember> 
         json.clear()
         let value = fields.doc.get(map, name) ?? continue
         if !fields.is_json(value) { fail fields.wrong(name, "a number JSON can hold") }
-        fields.push_json(value, mut json)
+        fields.push_json(mut json, value)
         let member = JsonMember { name, json: json.to_str() ?? "null" }
         let known = found.find_index({ other => other.name == member.name })
         if known is .Some(at) { found[at] = member } else { found.push(member) }

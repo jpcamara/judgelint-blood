@@ -220,7 +220,7 @@ priv struct Subject {
 
 /// Appends what decides a rule's questions about a source: its ranges,
 /// changed lines and judgehints. Sources that match share their questions.
-priv fn Subject.push_shape(subject: Subject, rule: Rule, id: RuleId, ranges: [Lines], mut out: std.bytes.Bytes) {
+priv fn Subject.push_shape(subject: Subject, mut out: std.bytes.Bytes, rule: Rule, id: RuleId, ranges: [Lines]) {
     out.push_u64(id.index())
     for range in ranges {
         out.push_byte(':')
@@ -278,7 +278,7 @@ priv fn States.begin(mut states: States, run: Run, group: RuleId)
 }
 
 /// Ends the state, and returns its SHA-256 and its JSON length in each protocol.
-priv fn States.finish(mut states: States, run: Run, group: RuleId) -> ([u8; 32], [u64; 2]) {
+priv fn States.finish(mut states: States, run: Run, group: RuleId) -> ([u8; 32], Protocol.Sizes) {
     let has_prose = false
     if states.contexts[group] is .Some(context) {
         states.json.push_bytes(context.tail)
@@ -291,15 +291,16 @@ priv fn States.finish(mut states: States, run: Run, group: RuleId) -> ([u8; 32],
     } else {
         len
     }
-    (std.crypto.sha256(states.json), [len, as_text])
+    (std.crypto.sha256(states.json), Protocol.Sizes { system_one: len, decisions: as_text })
 }
 
-/// Appends a directory's files to the state, as `push_directory` does.
+/// Appends a directory and its files to the state, and returns the files, or
+/// none for a directory that can't be judged.
 priv fn States.push_directory(mut states: States, run: Run, source: Source, changed: bool, mut scan: Scan) -> Option<Vec<str>>
     needs { std.sys.Fs, std.sys.Process, std.os.Libc }
     fails { Plan.Error }
 {
-    push_directory(run.project, source, changed, mut states.json, mut scan, mut states.text) catch { bad => fail .Project { bad } }
+    push_directory(mut states.json, run.project, source, changed, mut scan, mut states.text) catch { bad => fail .Project { bad } }
 }
 
 /// Writes a waiting job's state again, from its source as it is now, and
@@ -311,7 +312,7 @@ pub fn States.rewrite(mut states: States, run: Run, ask: Ask, held: Option<Held>
 {
     let written = try {
         states.begin(run, ask.group)?
-        ask.source.push_again(run.project, held, mut states.json, mut states.text) catch { bad => fail Plan.Error.Project { bad } }
+        ask.source.push_again(mut states.json, run.project, held, mut states.text) catch { bad => fail Plan.Error.Project { bad } }
     }
     let (digest, _) = states.finish(run, ask.group)
     written is .Ok(_) && digest == ask.state_digest
@@ -358,7 +359,7 @@ priv fn Planner.make_set(mut planner: Planner, run: Run, subject: Subject, touch
         let rule = run.rules[ruled.rule]
         let ranges = touched.ranges[ruled.from..ruled.from + ruled.count]
         shape.clear()
-        subject.push_shape(rule, ruled.rule, ranges, mut shape)
+        subject.push_shape(mut shape, rule, ruled.rule, ranges)
         let known: Option<Vec<QuestionId>> = if shared { planner.asked.lookup_bytes(shape) } else { .None }
         let ids: Vec<QuestionId> = known ?? {
             let made: Vec<QuestionId> = []
@@ -379,7 +380,7 @@ priv fn Planner.set_for(mut planner: Planner, run: Run, subject: Subject, touche
     let shape = std.mem.replace(mut planner.shape, std.bytes.Bytes.new())
     shape.clear()
     for ruled in touched.rules {
-        subject.push_shape(run.rules[ruled.rule], ruled.rule, touched.ranges[ruled.from..ruled.from + ruled.count], mut shape)
+        subject.push_shape(mut shape, run.rules[ruled.rule], ruled.rule, touched.ranges[ruled.from..ruled.from + ruled.count])
     }
     let known: Option<SetId> = if shared { planner.together.lookup_bytes(shape) } else { .None }
     let set = known ?? {
@@ -431,16 +432,16 @@ priv fn pack_pending(
     model: ModelId, endpoint: Endpoint, base: u64, questions: std.arena.Arena<QuestionId, Question>, set: QuestionSet,
     from: u64, mut out: Planned,
 ) -> bool {
-    let slot = endpoint.protocol.slot()
+    let protocol = endpoint.protocol
     let widest = 0
     for at in from..out.asked.len() {
-        widest = std.num.max(widest, questions[set.questions[out.asked[at].to_u64()]].tokens[slot])
+        widest = std.num.max(widest, questions[set.questions[out.asked[at].to_u64()]].tokens.get(protocol))
     }
     if base + widest >= endpoint.max_state_tokens { return false }
     let job = JobId.of(out.jobs.len())
     let request = Request { job, model, first: from, count: 0, tokens: base }
     for at in from..out.asked.len() {
-        let size = questions[set.questions[out.asked[at].to_u64()]].tokens[slot]
+        let size = questions[set.questions[out.asked[at].to_u64()]].tokens.get(protocol)
         if request.count > 0 && (request.tokens + size > endpoint.max_request_tokens || request.count >= endpoint.batch_size) {
             out.requests.push(request)
             request = Request { job, model, first: at, count: 0, tokens: base }
@@ -454,7 +455,7 @@ priv fn pack_pending(
 
 /// Looks a job's questions up in the cache, for each model, and packs the
 /// rest into requests.
-priv fn Planner.pack(mut planner: Planner, run: Run, set: SetId, digest: [u8; 32], state_len: [u64; 2]) -> Packed
+priv fn Planner.pack(mut planner: Planner, run: Run, set: SetId, digest: [u8; 32], state_len: Protocol.Sizes) -> Packed
     needs { std.sys.Fs }
     fails { Cache.Error }
 {
@@ -468,7 +469,7 @@ priv fn Planner.pack(mut planner: Planner, run: Run, set: SetId, digest: [u8; 32
         let from = planner.out.asked.len()
         planner.look_up(run, id, set, state)?
         if planner.out.asked.len() == from { continue }
-        let base = model.client.tokens(state_len[model.client.endpoint.protocol.slot()])
+        let base = model.client.tokens(state_len.get(model.client.endpoint.protocol))
         if !pack_pending(id, model.client.endpoint, base, planner.questions, planner.sets[set], from, mut planner.out) {
             planner.out.requests.truncate(requests)
             planner.out.asked.truncate(asked)
@@ -505,7 +506,7 @@ priv fn Touched.fill(mut touched: Touched, run: Run, members: [RuleId], line_cou
     for id in members {
         let from = touched.ranges.len()
         touched.every.clear()
-        run.rules[id].push_ranges(line_count, WINDOW_LINES, mut touched.every)
+        run.rules[id].push_ranges(mut touched.every, line_count, WINDOW_LINES)
         for range in touched.every {
             if is_touched(lines, range) { touched.ranges.push(range) }
         }
@@ -530,7 +531,7 @@ priv fn Planner.job_for(
     let (state_digest, state_len) = planner.states.finish(run, group)
     // A state past every model's limit is skipped before its questions
     // are made: a file of short lines could make a great many.
-    let too_large = run.config.models.all { endpoint => state_len[0] / 3 >= endpoint.max_state_tokens }
+    let too_large = run.config.models.all { endpoint => state_len.system_one / 3 >= endpoint.max_state_tokens }
     if too_large || unjudgeable {
         return .Settled { verdicts: skipped_verdicts(touched.rule_ids(), source.path, expected) }
     }
@@ -561,8 +562,8 @@ priv fn Planner.plan_state(
     planner.out.jobs.push(job)
 }
 
-/// The rules of the first group among `rules[from..]` not yet planned,
-/// moved to `members`; `rules` keeps the rest in order.
+/// Moves the rules of the first group in `rules` to `members`, and returns
+/// the group; `rules` keeps the rest in order.
 priv fn take_group(run: Run, mut rules: Vec<RuleId>, mut members: Vec<RuleId>) -> RuleId {
     let group = run.groups[rules[0]]
     members.clear()
@@ -605,6 +606,7 @@ priv fn Planner.skip_file(mut planner: Planner, run: Run, path: str)
     let members: Vec<RuleId> = []
     while !left.is_empty() {
         let group = take_group(run, mut left, mut members)
+        // The group's context is still read: one that can't be fails the run.
         planner.states.begin(run, group)?
         planner.out.jobs.push(.Settled { verdicts: skipped_verdicts(members, path, .None) })
     }

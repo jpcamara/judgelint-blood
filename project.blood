@@ -256,10 +256,7 @@ priv fn TreeWalk.enter(mut walk: TreeWalk, on_disk: str, prefix: str, depth: u64
 }
 
 /// Everything under `on_disk`, as paths relative to it that start with `prefix`.
-priv fn walk_tree(on_disk: str, prefix: str, skip_hidden: bool, max_depth: Option<u64>, follow_links: bool) -> Vec<Entry>
-    needs { std.sys.Fs }
-{
-    let walk = TreeWalk { skip_hidden, max_depth, follow_links }
+priv fn walk_tree(on_disk: str, prefix: str, move walk: TreeWalk) -> Vec<Entry> needs { std.sys.Fs } {
     walk.enter(on_disk, prefix, 1)
     walk.found
 }
@@ -292,7 +289,7 @@ priv fn is_literal_part(part: str) -> bool {
 priv fn Project.find_in_tree(project: Project, base: str, pattern: str) -> Vec<Entry> needs { std.sys.Fs } {
     let prefix = if base.is_empty() { "" } else { "$base/" }
     project.tree.with { mut tree =>
-        if tree is .None { tree = .Some(walk_tree(project.root, "", true, .None, false)) }
+        if tree is .None { tree = .Some(walk_tree(project.root, "", TreeWalk { skip_hidden: true, max_depth: .None, follow_links: false })) }
         let found: Vec<Entry> = []
         if tree is .Some(entries) {
             for entry in entries {
@@ -326,7 +323,7 @@ pub fn Project.find(project: Project, pattern: str) -> Vec<Entry> needs { std.sy
         let recursive = rest.contains("**")
         let depth: Option<u64> = if recursive { .None } else { .Some(parts.len() - literal) }
         let prefix = if base.is_empty() { "" } else { "$base/" }
-        let under = walk_tree(on_disk, prefix, !is_hidden(rest), depth, !recursive)
+        let under = walk_tree(on_disk, prefix, TreeWalk { skip_hidden: !is_hidden(rest), max_depth: depth, follow_links: !recursive })
         under.retain { entry => walk.glob_at(pattern, 0, entry.path, 0, .Sensitive) }
         under
     }

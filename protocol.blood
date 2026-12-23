@@ -36,11 +36,18 @@ pub fn Protocol.state_key(protocol: Protocol) -> str {
     }
 }
 
-/// The protocol's place in a pair of per-protocol values.
-pub fn Protocol.slot(protocol: Protocol) -> u64 {
+/// A size in each protocol.
+@derive(Copy)
+pub struct Protocol.Sizes {
+    system_one: u64 = 0
+    decisions: u64 = 0
+}
+
+/// The size in `protocol`.
+pub fn Protocol.Sizes.get(sizes: Protocol.Sizes, protocol: Protocol) -> u64 {
     match protocol {
-        .SystemOne => 0,
-        .Decisions => 1,
+        .SystemOne => sizes.system_one,
+        .Decisions => sizes.decisions,
     }
 }
 

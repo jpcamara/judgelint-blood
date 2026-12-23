@@ -14,10 +14,10 @@ test "numbers lines and covers the file with windows" {
     assert state == "1: one\\n2: two\\n3: three\\n"
     assert scan.line_count == 3
     let found: Vec<Lines> = []
-    push_windows(0, 40, mut found)
+    push_windows(mut found, 0, 40)
     assert found.is_empty()
-    push_windows(3, 2, mut found)
-    push_windows(3, 40, mut found)
+    push_windows(mut found, 3, 2)
+    push_windows(mut found, 3, 40)
     assert found == [Lines { first: 1, last: 2 }, Lines { first: 3, last: 3 }, Lines { first: 1, last: 3 }]
 }
 
@@ -75,14 +75,14 @@ test "a directory is sent as its files" {
         let out = std.bytes.Bytes.new()
         let text = std.bytes.Bytes.new()
         let scan = Scan {}
-        let files = push_directory(project, source, false, mut out, mut scan, mut text)?
+        let files = push_directory(mut out, project, source, false, mut scan, mut text)?
         assert files == .Some(["a/helper.rb", "a/index.rb"])
         assert out == b"Directory: a\\n\\nPath: a/helper.rb\\n\\n1: SMELL # judgehint: kept\\n\\nPath: a/index.rb\\n\\n1: one\\n"
         assert scan.line_count == 2 && scan.hints == [1]
         // Read again, it's the same.
         let again = std.bytes.Bytes.new()
         let planned = Source { path: "a", shown_as: .None, origin: .Directory { files: files ?? [] } }
-        planned.push_again(project, .None, mut again, mut text)?
+        planned.push_again(mut again, project, .None, mut text)?
         assert again.view_of() == out.view_of()
         assert planned.places() == ["a/helper.rb", "a/index.rb"]
         let shown = Source { path: "examples/fail/a", shown_as: .Some("a"), origin: .File }
@@ -105,19 +105,19 @@ test "a directory that can't all be sent is unjudgeable" {
         let text = std.bytes.Bytes.new()
         let scan = Scan {}
         // Binary files are left out.
-        assert push_directory(project, source, false, mut out, mut scan, mut text)? == .Some(["a/index.rb"])
+        assert push_directory(mut out, project, source, false, mut scan, mut text)? == .Some(["a/index.rb"])
         // But not from a change, unless they're never code.
         out.clear()
-        assert push_directory(project, source, true, mut out, mut scan, mut text)? is .None
+        assert push_directory(mut out, project, source, true, mut scan, mut text)? is .None
         assert out == b"Directory: a\\n\\n" && scan.line_count == 0
         std.sys.Fs.remove("$root/a/data.bin")?
         project.clear_tree()
-        assert push_directory(project, source, true, mut out, mut scan, mut text)? is .Some(_)
+        assert push_directory(mut out, project, source, true, mut scan, mut text)? is .Some(_)
         // 4 MB together at most.
         std.sys.Fs.write("$root/a/big0.rb", Vec.filled(3 << 20, 'x'))?
         std.sys.Fs.write("$root/a/big1.rb", Vec.filled(3 << 20, 'x'))?
         project.clear_tree()
-        assert push_directory(project, source, false, mut out, mut scan, mut text)? is .None
+        assert push_directory(mut out, project, source, false, mut scan, mut text)? is .None
     }
 }
 
@@ -134,6 +134,6 @@ test "a directory's name is not a pattern" {
         let out = std.bytes.Bytes.new()
         let text = std.bytes.Bytes.new()
         let scan = Scan {}
-        assert push_directory(project, source, true, mut out, mut scan, mut text)? == .Some(["a/pay[1]/bad.rb"])
+        assert push_directory(mut out, project, source, true, mut scan, mut text)? == .Some(["a/pay[1]/bad.rb"])
     }
 }

@@ -60,7 +60,7 @@ pub struct Question {
     /// What the cache files its answers under.
     digest: str
     /// What the question adds to a request, in each protocol.
-    tokens: [u64; 2]
+    tokens: Protocol.Sizes
 }
 
 /// The lines asked about: "lines 41-80", or the changed ones, as "line 7" or
@@ -182,6 +182,13 @@ priv fn question_digest(instructions: str, form: Form) -> str {
     std.enc.hex_32(std.crypto.sha256(json))
 }
 
+/// What the question adds to a request in `protocol`: three bytes a token.
+priv fn Question.tokens_in(question: Question, protocol: Protocol) -> u64 {
+    let rendered = std.bytes.Bytes.new()
+    protocol.push_question(mut rendered, question)
+    (rendered.len() + question.key.len() + 6) / 3
+}
+
 /// The question `rule` asks of `lines`.
 pub fn Question.new(
     rule: Rule,
@@ -205,13 +212,11 @@ pub fn Question.new(
         digest: question_digest(instructions, form),
         instructions,
         form,
-        tokens: [0, 0],
+        tokens: Protocol.Sizes {},
     }
-    let rendered = std.bytes.Bytes.new()
-    for protocol in [Protocol.SystemOne, Protocol.Decisions] {
-        rendered.clear()
-        protocol.push_question(mut rendered, question)
-        question.tokens[protocol.slot()] = (rendered.len() + question.key.len() + 6) / 3
+    question.tokens = Protocol.Sizes {
+        system_one: question.tokens_in(.SystemOne),
+        decisions: question.tokens_in(.Decisions),
     }
     question
 }

@@ -172,7 +172,7 @@ priv fn fail_when_of(fields: Fields) -> Option<FailWhen> {
     let word = if fields.doc.kind(node) == .Scalar { fields.doc.as_str(node) ?? "" } else { "" }
     if word == "yes" || word == "no" { return .Some(if word == "yes" { .Yes } else { .No }) }
     let found = std.bytes.Bytes.new()
-    fields.push_json(node, mut found)
+    fields.push_json(mut found, node)
     .Some(.Neither { found: found.to_str() ?? "" })
 }
 
@@ -356,9 +356,9 @@ pub fn Rule.is_convention(rule: Rule) -> bool {
 /// Appends the ranges to ask about in a source of `line_count` lines:
 /// windows of `size` lines, or the whole file or directory, even an empty
 /// one, which can still break a rule.
-pub fn Rule.push_ranges(rule: Rule, line_count: u64, size: u64, mut into: Vec<Lines>) {
+pub fn Rule.push_ranges(rule: Rule, mut into: Vec<Lines>, line_count: u64, size: u64) {
     if rule.scope == .Window {
-        push_windows(line_count, size, mut into)
+        push_windows(mut into, line_count, size)
     } else {
         into.push(Lines { first: 1, last: std.num.max(line_count, 1) })
     }

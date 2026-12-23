@@ -119,6 +119,8 @@ pub fn Git.files(git: Git, holds: Project.Holds) -> Option<Vec<str>> needs { std
     }
     if !succeeded(ran) {
         let said = first_line(ran.stderr)
+        // git has one exit status for every fatal error. Only its words
+        // tell a directory outside a repository from a listing that failed.
         if said.contains("not a git repository") { return .None }
         fail .ListingFailed { said }
     }
