@@ -49,7 +49,7 @@ Run both binaries on the same projects and compare them:
 script/differential.rb ../judgelint-0.2.4/target/release/judgelint ./judgelint
 ```
 
-This starts a mock model on localhost and runs 274 cases. For each one it
+This starts a mock model on localhost and runs 276 cases. For each one it
 compares the exit code, stdout, stderr, the requests sent and the cache file
 written. Two of the cases delay one request and fail if that delays any
 others. It takes a few minutes, partly because one case waits through every
@@ -71,6 +71,7 @@ Everything is in one namespace, `judgelint`. Unit tests are in the
 | `source.blood`, `question.blood`, `plan.blood` | Building the list of requests |
 | `cache.blood` | The cache file |
 | `client.blood`, `protocol.blood`, `send.blood` | Sending requests and reading answers |
+| `ipv6.blood` | IPv6 support for the `http` package |
 | `settle.blood`, `verdict.blood` | Turning answers into verdicts |
 | `report.blood`, `paint.blood`, `usage.blood` | Reports, colors and cost |
 
@@ -125,8 +126,8 @@ requests open, so the mock's delay sets the time.
 - Errors that come from a library, such as a YAML syntax error or a failed
   connection, use the Blood library's wording after judgelint's own.
 - The `User-Agent` header says `blood`.
-- It can't connect to a model over IPv6, because Blood's `http` package
-  doesn't support it yet. It retries for 14 seconds and then fails.
+- When a host has both IPv4 and IPv6 addresses, the IPv4 addresses are tried
+  first. Rust uses the order the system gives.
 - Requests go out in plan order. Rust's threads send them in whatever order
   they get to them. When a run fails, the requests already sent can differ.
 - New cache records can be in a different order. Both versions read either

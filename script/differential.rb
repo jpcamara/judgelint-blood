@@ -47,14 +47,18 @@ class Mock
   def initialize
     @server = TCPServer.new("127.0.0.1", 0)
     @port = @server.addr[1]
+    @ipv6_server = TCPServer.new("::1", @port)
     @requests = []
     @responses = nil
     @stall = nil
     @lock = Mutex.new
-    @thread = Thread.new { loop { Thread.new(@server.accept) { |client| serve(client) } } }
+    @threads = [@server, @ipv6_server].map do |server|
+      Thread.new { loop { Thread.new(server.accept) { |client| serve(client) } } }
+    end
   end
 
   def base = "http://127.0.0.1:#{@port}"
+  def ipv6_base = "http://[::1]:#{@port}"
 
   def reset(responses = nil, stall: nil)
     @lock.synchronize do
@@ -479,6 +483,9 @@ add("an answer wrapped in a result object", [], -> { config; rule("smell"); writ
   "result" => { "answers" => { "smell.1-1" => { "type" => "noul", "noul" => 0.97 } }, "usage" => { "input_tokens" => 7 } },
   "success" => true
 )]])
+add("a model on an IPv6 address", ["-f", "json"], -> { full; config(model: { "api_base" => MOCK.ipv6_base }) })
+add("nothing listening on an IPv6 address", [], -> { smelly; config(model: { "api_base" => "http://[::1]:1" }) },
+    wording: "Couldn't reach typesafe:jev-latest at http://[::1]:1/v1/systemone: ", takes: 0.0..1.5)
 # A refused connection fails immediately. Any other connection failure is
 # retried three times, after 2, 4 and 8 seconds.
 add("nothing listening", [], -> { smelly; config(model: { "api_base" => "http://127.0.0.1:1" }) },

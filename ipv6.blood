@@ -1,0 +1,83 @@
+/// Lets the `http` package reach a model over IPv6.
+///
+/// The package keeps only a host's IPv4 addresses. `Ipv6` sits under it as
+/// both the host lookup and the network. The lookup gives the package a
+/// stand-in IPv4 address for each IPv6 address, and the network replaces the
+/// stand-in with the real address when it connects.
+namespace judgelint
+
+/// The first stand-in address, 240.0.0.0. The block it starts is reserved
+/// and can't be routed, so a stand-in can't be mistaken for a real host.
+priv const FIRST_STAND_IN: u32 = 0xF0000000
+
+/// The most IPv6 addresses a run can use.
+priv const STAND_INS: u64 = 1 << 24
+
+/// The stand-in for `ip`, adding it to `known` when it's new. None when
+/// `known` is full.
+priv fn stand_in(mut known: Vec<std.sys.Ipv6Addr>, ip: std.sys.Ipv6Addr) -> Option<str> {
+    let at = known.find_index({ other => other == ip }) ?? known.len()
+    if at >= STAND_INS { return .None }
+    if at == known.len() { known.push(ip) }
+    .Some(std.sys.Ipv4Addr.from_bits(FIRST_STAND_IN + at.to_u32()).text())
+}
+
+/// The address to connect to for `addr`: the IPv6 address it stands in for,
+/// or `addr` itself.
+priv fn real_addr(known: Vec<std.sys.Ipv6Addr>, addr: std.sys.SocketAddr) -> std.sys.SocketAddr {
+    let bits = if addr.ip() is .V4(ip) { ip.bits() } else { return addr }
+    if bits < FIRST_STAND_IN { return addr }
+    let ip = known.get((bits - FIRST_STAND_IN).to_u64()) ?? return addr
+    std.sys.SocketAddr.v6(ip, addr.port())
+}
+
+/// Connects to IPv6 addresses through stand-ins. A host's IPv4 addresses are
+/// tried first, so a host with both works even where IPv6 doesn't.
+pub layer Ipv6: http.HostLookup, std.sys.Net needs { http.HostLookup, std.sys.Net } {
+    let known: std.sync.Shared<std.sync.Mutex<Vec<std.sys.Ipv6Addr>>> = std.sync.Shared.new_mutex([])
+
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        let found = http.HostLookup.resolve(host)?
+        std.sync.Shared.with_mutex(known) { mut known =>
+            let first: Vec<str> = []
+            let last: Vec<str> = []
+            for text in found {
+                match (try std.sys.Ipv6Addr.parse(text)) {
+                    .Ok(ip) => if stand_in(mut known, ip) is .Some(address) { last.push(address) },
+                    .Err(_) => first.push(text.clone()),
+                }
+            }
+            for address in move last { first.push(address) }
+            first
+        }
+    }
+
+    fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
+        std.sys.Net.connect_start(std.sync.Shared.with_mutex(known) { mut known => real_addr(known, addr) })?
+    }
+    fn connect(addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        std.sys.Net.connect(std.sync.Shared.with_mutex(known) { mut known => real_addr(known, addr) }, timeout)?
+    }
+
+    fn socket(family: std.sys.IpFamily, kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } { std.sys.Net.socket(family, kind)? }
+    fn listen(addr: std.sys.SocketAddr, options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } { std.sys.Net.listen(addr, options)? }
+    fn accept(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { std.sys.Net.accept(listener)? }
+    fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { std.sys.Net.accept_nonblocking(listener)? }
+    fn connect_finish(fd: std.os.Fd) fails { std.sys.IoError } { std.sys.Net.connect_finish(fd)? }
+    fn set_nonblocking(fd: std.os.Fd, on: bool) fails { std.sys.IoError } { std.sys.Net.set_nonblocking(fd, on)? }
+    fn local_port(fd: std.os.Fd) -> u16 fails { std.sys.IoError } { std.sys.Net.local_port(fd)? }
+    fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } { std.sys.Net.send(fd, bytes)? }
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } { std.sys.Net.send_from(fd, tx, from)? }
+    fn send_vectored2(fd: std.os.Fd, a: [u8], b: [u8]) -> u64 fails { std.sys.IoError } { std.sys.Net.send_vectored2(fd, a, b)? }
+    fn try_sendfile_os(fd: std.os.Fd, file: std.sys.NativeFileFd, offset: u64, len: u64) -> Option<u64> fails { std.sys.IoError } {
+        std.sys.Net.try_sendfile_os(fd, file, offset, len)?
+    }
+    fn native_fd(fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { std.sys.Net.native_fd(fd) }
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } { std.sys.Net.recv_upto(fd, mut into, max_bytes)? }
+    fn readable(fd: std.os.Fd) -> u64 fails { std.sys.IoError } { std.sys.Net.readable(fd)? }
+    fn shutdown_write(fd: std.os.Fd) fails { std.sys.IoError } { std.sys.Net.shutdown_write(fd)? }
+    fn bind(fd: std.os.Fd, addr: std.sys.SocketAddr) fails { std.sys.IoError } { std.sys.Net.bind(fd, addr)? }
+    fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } { std.sys.Net.send_to(fd, addr, bytes)? }
+    fn recv_from(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } { std.sys.Net.recv_from(fd, mut into, max)? }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } { std.sys.Net.close(move fd)? }
+}

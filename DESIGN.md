@@ -163,6 +163,19 @@ keeps only the text of the system error. `is_connection_refused` in
 test connects to a closed port and will fail if a new version of Blood changes
 the text.
 
+### IPv6
+
+The `http` package only connects to IPv4 addresses. In Blood, host lookup and
+the network are services that a program can replace, so `ipv6.blood` provides
+both. When a host has an IPv6 address, the lookup returns a stand-in from
+240.0.0.0/4, a reserved block of IPv4 addresses that no real host uses. When
+the package connects to the stand-in, the network layer connects to the IPv6
+address instead. TLS certificates are still checked against the host name from
+the URL.
+
+IPv4 addresses are tried first, so a host with both kinds still works on a
+network where IPv6 is broken.
+
 ### Tests
 
 The unit tests in `send_tests.blood` run the sender against a small server on

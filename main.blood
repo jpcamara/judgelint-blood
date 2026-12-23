@@ -132,7 +132,9 @@ pub fn main() -> u8 {
         // Ignore SIGPIPE so that writing to a closed pipe returns an error and
         // doesn't kill the process.
         std.sys.Process.ignore_sigpipe()
-        let status = try { provide { http.DnsLookup, http.HostLookup.Cached(HOST_TTL) } { run(std.os.args_bytes().view_of()) } }
+        // `Ipv6` has to wrap `Cached`, because `Cached` returns a literal
+        // address without calling the lookup it wraps.
+        let status = try { provide { http.DnsLookup, http.HostLookup.Cached(HOST_TTL) } { provide { Ipv6 } { run(std.os.args_bytes().view_of()) } } }
         match status {
             .Ok(code) => code,
             .Err(cause) => {
