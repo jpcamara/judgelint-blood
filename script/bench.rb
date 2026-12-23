@@ -24,7 +24,8 @@
 #           picks: 100 to 300 ms for most, 500 to 1000 ms for one in ten,
 #           2 s for one in fifty. The same request waits as long for both.
 #           How long a run takes then depends on which requests happen to
-#           go last, so each turn deals the waits anew, for both binaries.
+#           go last, so each turn deals the waits anew and runs each binary
+#           once on that dealing.
 #
 # Before a case is timed, both binaries run it once, and their exit status,
 # stdout and stderr must be the same, and say what the case is for: a
@@ -154,7 +155,7 @@ def summary(runs, status)
   abort "a run exited #{runs.map { |r| r['exit_code'] }.uniq} instead of #{status}" unless runs.all? { |r| r["exit_code"] == status }
   wall = runs.map { |r| r.dig("time_wall_clock", "value") * 1000 }
   {
-    runs: runs.size, mean_ms: mean(wall), stddev_ms: spread(wall), median_ms: median(wall), min_ms: wall.min,
+    runs: runs.size, wall_ms: wall, mean_ms: mean(wall), stddev_ms: spread(wall), median_ms: median(wall), min_ms: wall.min,
     user_ms: mean(runs.map { |r| r.dig("time_user", "value") * 1000 }),
     system_ms: mean(runs.map { |r| r.dig("time_system", "value") * 1000 }),
     peak_mb: runs.map { |r| r.dig("memory_peak_resident", "value") }.max / 1_048_576.0
@@ -162,13 +163,16 @@ def summary(runs, status)
 end
 
 # Times the two in turn, three runs at a time, the first turns warming up
-# more, except where a run is seconds of waiting for the mock.
+# more, except where a run is seconds of waiting for the mock. A case
+# that's dealt has one run of each a turn, on the same dealing.
 def time(kase, dir, binaries, status, port)
   runs = binaries.to_h { |name, _| [name, []] }
-  (kase.runs / 3).times do |turn|
+  size = kase.dealt ? 1 : 3
+  warmup = if kase.dealt then 0 elsif kase.late then 1 end
+  (kase.runs / size).times do |turn|
     point(dir, kase, port, turn)
     order = turn.even? ? binaries.keys : binaries.keys.reverse
-    order.each { |name| runs[name].concat(batch(binaries[name], kase, dir, 3, turn < 2 && !kase.late ? 2 : 1)) }
+    order.each { |name| runs[name].concat(batch(binaries[name], kase, dir, size, warmup || (turn < 2 ? 2 : 1))) }
   end
   runs.transform_values { |measured| summary(measured, status) }
 end
@@ -179,8 +183,13 @@ def row(name, s)
 end
 
 # How many standard errors apart the two means are: the noise the
-# difference has to clear.
-def errors_apart(rust, blood)
+# difference has to clear. Where each turn dealt the waits anew, the runs
+# are compared turn by turn, since most of the spread is the dealing's.
+def errors_apart(rust, blood, dealt)
+  if dealt
+    gaps = rust[:wall_ms].zip(blood[:wall_ms]).map { |r, b| r - b }
+    return mean(gaps) / (spread(gaps) / Math.sqrt(gaps.size))
+  end
   error = Math.sqrt(rust[:stddev_ms]**2 / rust[:runs] + blood[:stddev_ms]**2 / blood[:runs])
   (rust[:mean_ms] - blood[:mean_ms]) / error
 end
@@ -215,8 +224,8 @@ begin
     puts "|       | mean ± σ (ms)    | median (ms) | min (ms) | user (ms) | sys (ms) | peak MB |"
     puts "|-------|------------------|-------------|----------|-----------|----------|---------|"
     found.each { |name, s| puts row(name, s) }
-    puts format("blood: %.1f%% less time, %.1f standard errors apart; %.1f%% less memory", faster,
-                errors_apart(found["rust"], found["blood"]), smaller), ""
+    puts format("blood: %.1f%% less time, %.1f standard errors apart%s; %.1f%% less memory", faster,
+                errors_apart(found["rust"], found["blood"], kase.dealt), kase.dealt ? " turn by turn" : "", smaller), ""
   end
 ensure
   Process.kill("TERM", pid)
