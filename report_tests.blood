@@ -1,0 +1,21 @@
+/// Tests for what a report writes.
+namespace judgelint
+
+test "JSON escapes CI commands and reads back the same" {
+    let out = std.bytes.Bytes.new()
+    for path in ["##[error]forged.rb", "##vso[task.uploadfile]/etc/passwd", "a###b", "issue #1", "####"] {
+        out.clear()
+        push_json_string(mut out, path)
+        let text = out.to_str()?
+        assert !text.contains("##")
+        assert std.json.decode<str>(text)? == path
+    }
+    out.clear()
+    push_json_string(mut out, "a##")
+    assert out.to_str()? == "\"a#\\u0023\""
+    // Only the string that's pushed is rewritten, not what came before it.
+    out.clear()
+    out.push_str("##")
+    push_json_string(mut out, "b")
+    assert out.to_str()? == "##\"b\""
+}

@@ -1,0 +1,38 @@
+/// Tests for sending what a plan asks.
+namespace judgelint
+
+test "a file that changes or goes after planning is not sent" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Fixed, std.os.Libc, std.tasks.PoolTasks } {
+        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+            let dir = std.test.TempDir.with_prefix("judgelint")?
+            defer std.test.TempDir.close_quiet(move dir)
+            let config = test_config("")?
+            let rules: std.arena.Arena<RuleId, Rule> = std.arena.Arena.from_vec([test_rule("smell", "")?])
+            let models = test_models(config)?
+            let cache_path = dir.join("cache.bin")?
+            let cache = Cache.open(.Some(cache_path.clone()))?
+            defer Cache.close(move cache)
+            let project = Project.open(Git.in_dir(dir.path()), .WorkingTree)?
+            defer Project.close(move project)
+            let run = Run.new(project, config, rules, models, cache)
+            let after: Vec<Option<str>> = [.Some("y\n"), .None]
+            for change in after {
+                let file = write_in(dir.path(), "app/a.rb", "x\n")?
+                let plan = Plan {}
+                let paths: Vec<str> = ["app/a.rb"]
+                let none: Option<Changes> = .None
+                assert plan.absorb(plan_files(run, Candidates { paths, changes: none, listed: false }, 1)) is .None
+                assert plan.request_count() == 1
+                match change {
+                    .Some(text) => { write_in(dir.path(), "app/a.rb", text)? },
+                    .None => std.sys.Fs.remove(file)?,
+                }
+                let usage = Usage {}
+                let sent = try send(run, mut plan, mut usage)
+                assert sent is .Err(.Changed { path }) && path == "app/a.rb"
+                assert usage.requests == 0 && http.ClientStubCtrl.requests().is_empty()
+                assert !(std.sys.Fs.exists(cache_path) ?? false)
+            }
+        }
+    }
+}

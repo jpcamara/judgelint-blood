@@ -1,0 +1,67 @@
+/// Tests for the program from its arguments to its exit status. No model
+/// answers and no process is started.
+namespace judgelint
+
+/// Runs judgelint with `args` and returns its exit status.
+fn run_with(args: [str]) -> u8
+    needs { http.Client, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc }
+{
+    let given: Vec<std.bytes.Bytes> = [std.bytes.Bytes.from_vec(std.bytes.of_str(arg)) for arg in args]
+    run(given)
+}
+
+test "the version is printed and nothing else is done" {
+    provide { std.sys.Fs.Empty, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Process.Test, std.os.Libc, std.tasks.PoolTasks } {
+        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+            assert run_with(["--version"]) == 0
+            assert std.sys.Stdio.Capture.stdout_text()? == "judgelint 0.2.4\n"
+            assert std.sys.Stdio.Capture.stderr_text()? == ""
+        }
+    }
+}
+
+test "providers lists each provider on a line" {
+    provide { std.sys.Fs.Empty, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Process.Test, std.os.Libc, std.tasks.PoolTasks } {
+        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+            assert run_with(["providers"]) == 0
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert out.starts_with("typesafe      jev-latest")
+            for preset in presets() { assert "\n$out".contains("\n${preset.name} ") }
+            assert std.sys.Stdio.Capture.stderr_text()? == ""
+        }
+    }
+}
+
+test "init writes CONVENTIONS.md once and says what's next" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Process.Test, std.os.Libc, std.tasks.PoolTasks } {
+        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+            assert run_with(["init"]) == 0
+            assert std.sys.Stdio.Capture.stdout_text()? == "create  CONVENTIONS.md\n"
+            assert std.sys.Stdio.Capture.stderr_text()?.starts_with("Next: set TYPESAFE_API_KEY")
+            assert std.sys.Fs.read_text("CONVENTIONS.md")? == CONVENTIONS
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_with(["init"]) == 0
+            assert std.sys.Stdio.Capture.stdout_text()? == "exists  CONVENTIONS.md\n"
+        }
+    }
+}
+
+test "arguments that can't be read are status 2, with why on stderr" {
+    provide { std.sys.Fs.Empty, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Process.Test, std.os.Libc, std.tasks.PoolTasks } {
+        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+            let refused: Vec<Vec<str>> = [["--format", "nope"], ["--base", "main", "--pr"], ["rules", "--pr"], ["--no-such-flag"]]
+            for args in refused {
+                std.sys.Stdio.Capture.clear_stderr()
+                assert run_with(args) == 2
+                assert std.sys.Stdio.Capture.stdout_text()? == ""
+                assert std.sys.Stdio.Capture.stderr_text()?.starts_with("error: ")
+            }
+        }
+    }
+}
+
+test "a report that can't be written fails the run" {
+    provide { std.sys.Fs.Empty, std.sys.Stdio.BrokenPipe, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Process.Test, std.os.Libc, std.tasks.PoolTasks } {
+        provide { http.Client.Stub(http.ClientStubConfig.empty()) } { assert run_with(["providers"]) == 2 }
+    }
+}

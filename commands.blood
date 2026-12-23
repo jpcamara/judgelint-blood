@@ -9,8 +9,6 @@ priv const FILE_TASKS: u64 = 4
 
 /// Why a command failed.
 pub enum CommandError {
-    BaseWithPr
-    NotACheck
     Change { bad: ChangeError }
     Git { bad: GitError }
     Project { bad: ProjectError }
@@ -33,8 +31,6 @@ pub enum CommandError {
 /// What the user is told.
 pub fn CommandError.message(error: CommandError) -> str {
     match error {
-        .BaseWithPr => "--base and --pr can't be used together",
-        .NotACheck => "--base and --pr only work with check",
         .Change { bad } => bad.message(),
         .Git { bad } => bad.message(),
         .Project { bad } => bad.message(),
@@ -232,13 +228,21 @@ priv fn plan_candidates(run: Run, mut plan: Plan, files: Candidates)
     if failed is .Some(failure) { fail .Plan { bad: failure.error } }
 }
 
+/// How much of the project a check covers.
+pub enum Extent {
+    /// Everything the specs govern.
+    Whole
+    /// What changed since the merge base with this ref, uncommitted work
+    /// included.
+    Since { reference: str }
+    /// A pull request: its commits since its base branch.
+    PullRequest
+}
+
 /// What a check is limited to.
 pub struct Limits {
     paths: Vec<str>
-    /// Only what changed since the merge base with this ref.
-    base: Option<str>
-    /// A pull request: its commits since its base branch.
-    pr: bool
+    extent: Extent
 }
 
 /// Checks the files the specs govern, or those named.
@@ -246,12 +250,16 @@ pub fn Session.check(mut session: Session, limits: Limits) -> u8
     needs { http.Client, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc }
     fails { CommandError }
 {
-    if limits.base.is_some() && limits.pr { fail .BaseWithPr }
     let git = Git.in_dir(".")
-    let base: Option<str> = if limits.pr { .Some(pr_base(git) catch { bad => fail .Change { bad } }) } else { limits.base.clone() }
+    let pull_request = limits.extent is .PullRequest
+    let base: Option<str> = match limits.extent {
+        .Whole => .None,
+        .Since { reference } => .Some(reference.clone()),
+        .PullRequest => .Some(pr_base(git) catch { bad => fail .Change { bad } }),
+    }
     // A pull request is checked with its base branch's config, so it can't
     // change where its code is sent or which key goes with it.
-    let trusted: Option<Commit> = if limits.pr && base is .Some(reference) {
+    let trusted: Option<Commit> = if pull_request && base is .Some(reference) {
         .Some(Commit.new(git, reference) catch { bad => fail .Git { bad } })
     } else {
         .None
@@ -259,12 +267,12 @@ pub fn Session.check(mut session: Session, limits: Limits) -> u8
     // A pull request is its commits: what else is in the checkout, like
     // files an earlier step wrote, isn't part of it, whatever its
     // .gitignore says.
-    let project = Project.open(git.clone(), if limits.pr { .Tracked } else { .WorkingTree }) catch { bad => fail .Project { bad } }
+    let project = Project.open(git.clone(), if pull_request { .Tracked } else { .WorkingTree }) catch { bad => fail .Project { bad } }
     defer Project.close(move project)
     let config = Config.load(project, session.config, session.model, trusted) catch { bad => fail .Config { bad } }
     let rules = discover(project, config.threshold, config.ignore) catch { bad => fail .Rule { bad } }
     let changes: Option<Changes> = if base is .Some(reference) {
-        .Some(Changes.since(git, reference, limits.pr) catch { bad => fail .Change { bad } })
+        .Some(Changes.since(git, reference, pull_request) catch { bad => fail .Change { bad } })
     } else {
         .None
     }

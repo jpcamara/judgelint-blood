@@ -1,0 +1,38 @@
+/// Tests for the commands' own steps.
+namespace judgelint
+
+test "init writes only a new file" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("judgelint")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let project = dir.join("project")?
+        std.sys.Fs.make_dir_all(project)?
+        let path = "$project/CONVENTIONS.md"
+        std.sys.Fs.symlink("../outside.md", path)?
+        // A link to nothing is kept, and nothing is written through it.
+        assert !create_new(path, "x")?
+        assert !(std.sys.Fs.exists(dir.join("outside.md")?) ?? false)
+        std.sys.Fs.remove(path)?
+        assert create_new(path, "x")?
+        assert std.sys.Fs.read_text(path)? == "x"
+        assert !create_new(path, "y")? && std.sys.Fs.read_text(path)? == "x"
+    }
+}
+
+test "a change keeps every changed path but deletions and directories" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.test.TempDir.with_prefix("judgelint")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        write_in(root, "app/a.rb", "x\n")?
+        write_in(root, "vendor/sub/x.rb", "x\n")?
+        std.sys.Fs.symlink("nowhere.rb", "$root/app/link.rb")?
+        let project = Project.open(Git.in_dir(root), .WorkingTree)?
+        defer Project.close(move project)
+        let changes = Changes {}
+        changes.add_names("M\0app/a.rb\0A\0app/link.rb\0D\0app/gone.rb\0M\0vendor/sub\0")
+        let rules: std.arena.Arena<RuleId, Rule> = std.arena.Arena.new()
+        let changed: Option<Changes> = .Some(changes)
+        assert check_paths(project, rules, [], changed)? == ["app/a.rb", "app/link.rb"]
+    }
+}

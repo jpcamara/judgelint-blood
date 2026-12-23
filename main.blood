@@ -60,7 +60,9 @@ priv fn Session.dispatch(mut session: Session, move command: Command) -> u8
         .Check { base, pr, paths } => {
             // `check` names the default command; a file called that is ./check.
             let named = !paths.is_empty() && paths[0] == "check"
-            session.check(Limits { paths: if named { paths[1..].to_vec() } else { paths }, base, pr })?
+            // The two can't be given together: the arguments are refused first.
+            let extent: Extent = if pr { .PullRequest } else if base is .Some(reference) { .Since { reference } } else { .Whole }
+            session.check(Limits { paths: if named { paths[1..].to_vec() } else { paths }, extent })?
         },
         .Test { rules } => session.test(rules)?,
         .Rules => session.list_rules()?,
