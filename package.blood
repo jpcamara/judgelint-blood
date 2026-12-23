@@ -1,0 +1,5 @@
+Package {
+    name: "judgelint"
+    version: "0.1.0"
+    entry: "judgelint.main"
+}
