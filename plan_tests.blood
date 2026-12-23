@@ -156,3 +156,30 @@ test "a change to a link that is a directory touches it" {
         }
     }
 }
+
+test "a directory's state is its files and then the context" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.test.TempDir.with_prefix("judgelint")?
+        defer std.test.TempDir.close_quiet(move dir)
+        write_in(dir.path(), "a/index.rb", "one\n")?
+        write_in(dir.path(), "a/helper.rb", "SMELL\n")?
+        write_in(dir.path(), "types.rb", "Types = 1\n")?
+        let config = test_config("")?
+        let rule = test_rule("one-thing", "scope: directory\npaths: [\"*\"]\ncontext: [\"types.rb\"]")?
+        let rules: std.arena.Arena<RuleId, Rule> = std.arena.Arena.from_vec([rule])
+        let models = test_models(config)?
+        let cache = Cache.open(.None)?
+        defer Cache.close(move cache)
+        let project = Project.open(Git.in_dir(dir.path()), .WorkingTree)?
+        defer Project.close(move project)
+        let run = Run.new(project, config, rules, models, cache)
+        let planner = Planner {}
+        let none: Option<Changes> = .None
+        planner.plan_directories(run, ["a"], none)?
+        assert planner.out.jobs.len() == 1
+        // Written again for sending, the state is the one that was planned.
+        let states = States {}
+        assert planner.out.jobs[0] is .Waiting { ask } && states.rewrite(run, ask, .None)
+        assert states.json.to_str()? == "\"Directory: a\\n\\nPath: a/helper.rb\\n\\n1: SMELL\\n\\nPath: a/index.rb\\n\\n1: one\\n\\nContext, for reference only (not under review):\\n\\nPath: types.rb\\n\\nTypes = 1\\n\""
+    }
+}
