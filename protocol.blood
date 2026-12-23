@@ -271,40 +271,62 @@ priv fn is_refusal(answer: Option<std.json.Cursor>) -> bool {
     text_at(member(answer, "type")) == .Some("refusal")
 }
 
-/// Adds a yes/no question's answer, read from `field` of `answer`.
-priv fn push_yes(mut into: Answers, answer: Option<std.json.Cursor>, field: str, question: Question) fails { BadAnswer } {
-    if is_refusal(answer) { return into.push(.None) }
+/// Answers the yes/no question at `at`, from `field` of `answer`.
+priv fn set_yes(mut into: Answers, at: u64, answer: Option<std.json.Cursor>, field: str, question: Question) fails { BadAnswer } {
+    if is_refusal(answer) { return }
     let read: Option<f64> = if number(member(answer, field)) is .Some(value) { probability(value) } else { .None }
     let yes = read ?? fail .NoYesNo { key: question.key.clone(), shown: shown(answer) }
-    into.push(.Some([yes]))
+    into.set(at, [yes])
 }
 
-/// The probability `probabilities` gives the option `name`: in System One an
-/// object by option, in Decisions a list of {value, probability}. An option
-/// left out has no chance.
-priv fn option_probability(protocol: Protocol, probabilities: std.json.Cursor, name: str) -> Option<f64> {
-    match protocol {
-        .SystemOne => {
-            let given = member(.Some(probabilities), name) ?? return .Some(0.0)
-            probability(number(.Some(given))?)
-        },
-        .Decisions => {
-            // The last entry for a value is the one that counts.
-            let found: Option<f64> = .Some(0.0)
-            let entries = probabilities
-            while (entries.next_elem() ?? .None) is .Some(entry) {
-                if (text_at(member(.Some(entry), "value")) ?? "") != name { continue }
-                found = if number(member(.Some(entry), "probability")) is .Some(value) { probability(value) } else { .None }
-            }
-            found
-        },
+/// A System One choice's probability for each option, from an object by
+/// option, read in one pass. An option left out has no chance, and the
+/// first value under a name is the one that counts. None when a value
+/// isn't a probability.
+priv fn keyed_probabilities(probabilities: std.json.Cursor, options: [ChoiceOption]) -> Option<Vec<f64>> {
+    let values: Vec<f64> = Vec.filled(options.len, 0.0)
+    let given: Vec<bool> = Vec.filled(options.len, false)
+    // Answers mostly come in the order asked, so the option after the last is tried first.
+    let next: u64 = 0
+    let fields = probabilities
+    while (fields.next_field() ?? .None) is .Some(field) {
+        let at = if next < options.len && field.key_eq(options[next].name) {
+            next
+        } else {
+            options.find_index(|option| field.key_eq(option.name)) ?? continue
+        }
+        next = at + 1
+        if given[at] { continue }
+        given[at] = true
+        values[at] = probability(number(.Some(field.value))?)?
     }
+    .Some(values)
 }
 
-/// Adds a choice's answer: a probability for each of the question's options.
-priv fn push_choice(mut into: Answers, protocol: Protocol, answer: Option<std.json.Cursor>, question: Question, options: [ChoiceOption])
-    fails { BadAnswer } {
-    if is_refusal(answer) { return into.push(.None) }
+/// A Decisions choice's probability for each option, from a list of
+/// {value, probability}. An option left out has no chance, and the last
+/// entry for a value is the one that counts. None when one isn't a
+/// probability.
+priv fn listed_probabilities(probabilities: std.json.Cursor, options: [ChoiceOption]) -> Option<Vec<f64>> {
+    let values = Vec.with_capacity<f64>(options.len)
+    for option in options {
+        let found: Option<f64> = .Some(0.0)
+        let entries = probabilities
+        while (entries.next_elem() ?? .None) is .Some(entry) {
+            if (text_at(member(.Some(entry), "value")) ?? "") != option.name { continue }
+            found = if number(member(.Some(entry), "probability")) is .Some(value) { probability(value) } else { .None }
+        }
+        values.push(found?)
+    }
+    .Some(values)
+}
+
+/// Answers the choice at `at`: a probability for each of the question's
+/// options.
+priv fn set_choice(
+    mut into: Answers, at: u64, protocol: Protocol, answer: Option<std.json.Cursor>, question: Question, options: [ChoiceOption],
+) fails { BadAnswer } {
+    if is_refusal(answer) { return }
     let wanted: std.json.Kind = match protocol {
         .SystemOne => .Object,
         .Decisions => .Array,
@@ -313,15 +335,56 @@ priv fn push_choice(mut into: Answers, protocol: Protocol, answer: Option<std.js
     let kind: Option<std.json.Kind> = if probabilities is .Some(at) { try at.kind() } else { .None }
     if kind != .Some(wanted) { fail .NoChoice { key: question.key.clone(), shown: shown(answer) } }
     let given = probabilities ?? fail .NoChoice { key: question.key.clone(), shown: shown(answer) }
-    let values = Vec.with_capacity<f64>(options.len)
-    for option in options {
-        // What's there must be a probability, and they must add up to one.
-        let value = option_probability(protocol, given, option.name)
-            ?? fail .MalformedChoice { key: question.key.clone(), shown: shown(answer) }
-        values.push(value)
+    let read = match protocol {
+        .SystemOne => keyed_probabilities(given, options),
+        .Decisions => listed_probabilities(given, options),
     }
+    // What's there must be probabilities, and they must add up to one.
+    let values = read ?? fail .MalformedChoice { key: question.key.clone(), shown: shown(answer) }
     if !adds_up(values) { fail .MalformedChoice { key: question.key.clone(), shown: shown(answer) } }
-    into.push(.Some(values))
+    into.set(at, values)
+}
+
+/// Answers the question at `at` from `answer`, leaving it unanswered for a
+/// refusal. No answer, or one that isn't what the question takes, fails.
+priv fn set_answer(mut into: Answers, at: u64, protocol: Protocol, answer: Option<std.json.Cursor>, question: Question)
+    fails { BadAnswer }
+{
+    let field = match protocol {
+        .SystemOne => "noul",
+        .Decisions => "probability",
+    }
+    match question.form {
+        .YesNo { .. } => set_yes(mut into, at, answer, field, question)?,
+        .Choice { options } => set_choice(mut into, at, protocol, answer, question, options)?,
+    }
+}
+
+/// An answer that couldn't be read, and the place of its question.
+priv struct Unread {
+    at: u64
+    bad: BadAnswer
+}
+
+/// Reads a System One response's answers, an object by question key, in
+/// one pass over it. The first answer under a key is the one that counts,
+/// and the failure reported is that of the earliest question.
+priv fn read_keyed(answers: std.json.Cursor, questions: std.arena.Arena<QuestionId, Question>, asked: [QuestionId], mut into: Answers)
+    fails { BadAnswer }
+{
+    let seen: Vec<bool> = Vec.filled(asked.len, false)
+    let unread: Option<Unread> = .None
+    let fields = answers
+    while (fields.next_field() ?? .None) is .Some(field) {
+        let at = asked.find_index(|id| field.key_eq(questions[id].key)) ?? continue
+        if seen[at] { continue }
+        seen[at] = true
+        let read = try set_answer(mut into, at, .SystemOne, .Some(field.value), questions[asked[at]])
+        if read is .Err(bad) && !(unread is .Some(earlier) && earlier.at < at) { unread = .Some(Unread { at, bad }) }
+    }
+    let missing = seen.find_index(|found| !found) ?? asked.len
+    if unread is .Some(first) && first.at < missing { fail first.bad }
+    if missing < asked.len { set_answer(mut into, missing, .SystemOne, .None, questions[asked[missing]])? }
 }
 
 /// The name a Decisions answer carries, or none.
@@ -361,31 +424,20 @@ priv fn decision_for(answers: std.json.Cursor, question: Question, mut taken: u6
 pub fn Protocol.read_answers(
     protocol: Protocol, data: [u8], questions: std.arena.Arena<QuestionId, Question>, asked: [QuestionId], mut into: Answers,
 ) fails { BadAnswer } {
-    into.clear()
+    into.reset(asked.len)
     let root: Option<std.json.Cursor> = .Some(std.json.Cursor.new(data))
     let wanted: std.json.Kind = match protocol {
         .SystemOne => .Object,
         .Decisions => .Array,
     }
-    let answers = member(root, "answers")
-    let kind: Option<std.json.Kind> = if answers is .Some(at) { try at.kind() } else { .None }
+    let answers = member(root, "answers") ?? fail .NoAnswers { shown: shown(root) }
+    let kind: Option<std.json.Kind> = try answers.kind()
     if kind != .Some(wanted) { fail .NoAnswers { shown: shown(root) } }
-    let listed = answers ?? fail .NoAnswers { shown: shown(root) }
+    if protocol == .SystemOne { return read_keyed(answers, questions, asked, mut into)? }
     let taken: u64 = 0
-    for id in asked {
-        let question = questions[id]
-        let answer = match protocol {
-            .SystemOne => member(answers, question.key),
-            .Decisions => decision_for(listed, question, mut taken),
-        }
-        let field = match protocol {
-            .SystemOne => "noul",
-            .Decisions => "probability",
-        }
-        match question.form {
-            .YesNo { .. } => push_yes(mut into, answer, field, question)?,
-            .Choice { options } => push_choice(mut into, protocol, answer, question, options)?,
-        }
+    for at in 0..asked.len {
+        let question = questions[asked[at]]
+        set_answer(mut into, at, protocol, decision_for(answers, question, mut taken), question)?
     }
 }
 

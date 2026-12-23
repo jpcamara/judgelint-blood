@@ -80,6 +80,18 @@ test "Decisions answers match by name, then by order" {
     assert read_yes(.Decisions, data, [a, b])? == [.Some(0.7), .Some(0.2)]
 }
 
+test "System One answers come in any order, and the first under a key counts" {
+    let a = asked_about("a", "", 1, 40)?
+    let b = asked_about("b", "", 1, 40)?
+    let data = "{\"answers\": {\"other\": 1, \"b.1-40\": {\"noul\": 0.2}, \"a.1-40\": {\"noul\": 0.7}, \"b.1-40\": {\"noul\": 2}}}"
+    assert read_yes(.SystemOne, data, [a.clone(), b.clone()])? == [.Some(0.7), .Some(0.2)]
+    // The earliest question that can't be read is the one reported, missing or malformed.
+    let late = try read_yes(.SystemOne, "{\"answers\": {\"b.1-40\": {\"noul\": 2}}}", [a.clone(), b.clone()])
+    assert late is .Err(.NoYesNo { key: "a.1-40", shown: "nothing" })
+    let early = try read_yes(.SystemOne, "{\"answers\": {\"a.1-40\": {\"noul\": 2}}}", [a, b])
+    assert early is .Err(.NoYesNo { key: "a.1-40", shown: "{\"noul\":2}" })
+}
+
 test "refusals are none, not errors" {
     let a = asked_about("a", "", 1, 40)?
     assert read_yes(.Decisions, "{\"answers\": [{\"type\": \"refusal\", \"name\": \"a.1-40\"}]}", [a.clone()])? == [.None]
