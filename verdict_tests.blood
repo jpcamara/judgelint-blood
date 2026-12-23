@@ -1,0 +1,27 @@
+/// Tests for how a probability becomes a verdict.
+namespace judgelint
+
+test "thresholds and the uncertain band" {
+    let rule = test_rule("smell", "")?
+    let id = RuleId { index: 0 }
+    assert Verdict.classify(rule, id, "a.rb", 0.75, 0.4).status == .Violation
+    assert Verdict.classify(rule, id, "a.rb", 0.5, 0.4).status == .Uncertain
+    assert Verdict.classify(rule, id, "a.rb", 0.39, 0.4).status == .Pass
+}
+
+test "warnings never fail the run" {
+    let rules = std.arena.Arena.new<RuleId, Rule>()
+    let warning = rules.alloc(test_rule("smell", "severity: warning")?)
+    let error = rules.alloc(test_rule("other", "")?)
+    let warned = Verdict.classify(rules[warning], warning, "a.rb", 0.9, 0.4)
+    assert warned.status == .Violation
+    assert !warned.is_failing(rules)
+    assert Verdict.classify(rules[error], error, "a.rb", 0.9, 0.4).is_failing(rules)
+}
+
+test "an excused example isn't a violation" {
+    let id = RuleId { index: 0 }
+    assert Verdict { rule: id, path: "a.rb", status: .Excused, expected: .Some(.Pass) }.is_correct()
+    assert !Verdict { rule: id, path: "a.rb", status: .Excused, expected: .Some(.Fail) }.is_correct()
+    assert !Verdict { rule: id, path: "a.rb", status: .Refused, expected: .Some(.Pass) }.is_correct()
+}

@@ -1,0 +1,50 @@
+/// Tests for what the model is shown.
+namespace judgelint
+
+/// `text` numbered, as the inside of a JSON string, and what scanning found.
+priv fn numbered(text: str) -> (str, Scan) {
+    let out = std.bytes.Bytes.new()
+    let scan = Scan {}
+    push_numbered(mut out, text, mut scan)
+    (out.to_str() ?? "", scan)
+}
+
+test "numbers lines and covers the file with windows" {
+    let (state, scan) = numbered("one\ntwo\nthree")
+    assert state == "1: one\\n2: two\\n3: three\\n"
+    assert scan.line_count == 3
+    assert windows(3, 2) == [Lines { first: 1, last: 2 }, Lines { first: 3, last: 3 }]
+    assert windows(3, 40) == [Lines { first: 1, last: 3 }]
+    assert windows(0, 40).is_empty()
+}
+
+test "a line ends at its line feed, with or without a carriage return" {
+    let (state, scan) = numbered("a\r\n\nb\"\\\tc\r\n")
+    assert state == "1: a\\n2: \\n3: b\\\"\\\\\\tc\\n"
+    assert scan.line_count == 3
+    let (bare, _) = numbered("a\rb\n")
+    assert bare == "1: a\\rb\\n"
+}
+
+test "judgehints are read from comments only" {
+    let (state, scan) = numbered("x # judgehint: kept short\n")
+    assert scan.line_count == 1 && scan.hinted(Lines { first: 1, last: 1 }, false)
+    assert state == "1: x # judgehint: kept short\\n"
+
+    let (_, quoted) = numbered("raise \"judgehint: not a comment\"\n")
+    assert !quoted.hinted(Lines { first: 1, last: 1 }, false)
+
+    for line in ["// judgehint: a", "--judgehint: b", "/*   judgehint: c */", "<!-- judgehint: d -->", ";\tjudgehint: e"] {
+        assert has_judgehint(line)
+    }
+    assert has_judgehint("\"judgehint:\" # judgehint: the second one counts")
+    assert !has_judgehint("judgehint: at the start of a line")
+}
+
+test "a hint counts for the window it's in, or for the whole directory" {
+    let (_, scan) = numbered("a\nb # judgehint: why\nc\n")
+    assert scan.hints == [2]
+    assert !scan.hinted(Lines { first: 3, last: 3 }, false)
+    assert scan.hinted(Lines { first: 3, last: 3 }, true)
+    assert !Scan {}.hinted(Lines { first: 1, last: 9 }, true)
+}

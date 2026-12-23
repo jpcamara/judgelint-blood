@@ -1,0 +1,54 @@
+/// Tests for how questions are worded.
+namespace judgelint
+
+priv fn verdict_question(rule: Rule, first: u64, last: u64, move changed: Option<Vec<u64>>) -> Question {
+    Question.new(rule, Lines { first, last }, .Verdict, .None, move changed)
+}
+
+test "wording" {
+    let window = verdict_question(test_rule("smell", "")?, 41, 80, .None)
+    assert window.key == "smell.41-80"
+    assert window.instructions == "Look at lines 41-80 of the file; the rest is context. Does this code smell? Answer yes only when those lines do it, not when the question doesn't apply."
+
+    let file = verdict_question(test_rule("smell", "scope: file")?, 1, 100, .None)
+    assert file.instructions == "Does this code smell? Answer yes only when the code does it, not when the question doesn't apply."
+
+    let changed = verdict_question(test_rule("smell", "")?, 41, 80, .Some([43, 50, 51, 52]))
+    assert changed.key == "smell.41-80"
+    assert changed.instructions == "Look at lines 43, 50-52 of the file; the rest is context. Does this code smell? Answer yes only when those lines do it, not when the question doesn't apply."
+
+    assert verdict_question(test_bullet("No fetch.")?, 1, 40, .Some([7])).instructions
+        == "How does line 7 of the file relate to the following team rule? Rule: No fetch."
+
+    let validates = test_rule("smell", "question: Does it validate input first?\nfail_when: no")?
+    assert verdict_question(validates, 1, 100, .None).instructions == "Does it validate input first?"
+}
+
+test "a convention is a choice and asks where" {
+    let rule = test_bullet("No fetch outside the Store.")?
+    let verdict = verdict_question(rule, 41, 80, .None)
+    let place = Question.new(rule, Lines { first: 41, last: 80 }, .Where, .Some(["L41", "L42"]), .None)
+
+    assert verdict.key == "README.41-80" && place.key == "README.41-80.where"
+    assert verdict.is_choice() && place.is_choice()
+    assert verdict.instructions == "How do lines 41-80 of the file relate to the following team rule? Rule: No fetch outside the Store."
+    assert verdict.form is .Choice { options } && options == [
+        ChoiceOption { name: "breaks", about: .Some("The code clearly breaks the rule.") },
+        ChoiceOption { name: "follows", about: .Some("The code follows the rule.") },
+        ChoiceOption { name: "not_applicable", about: .Some("The rule doesn't apply to this code.") },
+    ]
+    assert place.instructions == "Which line, given by its number as L<number>, most clearly breaks the following team rule? Rule: No fetch outside the Store."
+    assert place.form is .Choice { options } && options == [
+        ChoiceOption { name: "L41", about: .None }, ChoiceOption { name: "L42", about: .None },
+    ]
+    assert Question.new(rule, Lines { first: 1, last: 3 }, .Where, .None, .None).option_count() == 3
+}
+
+test "a question is filed under a digest of its wording, as the Rust version computed it" {
+    let smell = verdict_question(test_rule("smell", "yes_means: It smells.")?, 1, 40, .None)
+    let json = "[\"Look at lines 1-40 of the file; the rest is context. Does this code smell? Answer yes only when those lines do it, not when the question doesn't apply.\",\"It smells.\",\"\",[]]"
+    assert smell.digest == std.enc.hex_32(std.crypto.sha256(json))
+    let place = Question.new(test_bullet("No fetch.")?, Lines { first: 1, last: 2 }, .Where, .None, .None)
+    let json = "[\"Which line, given by its number as L<number>, most clearly breaks the following team rule? Rule: No fetch.\",\"\",\"\",[[\"L1\",null],[\"L2\",null]]]"
+    assert place.digest == std.enc.hex_32(std.crypto.sha256(json))
+}
